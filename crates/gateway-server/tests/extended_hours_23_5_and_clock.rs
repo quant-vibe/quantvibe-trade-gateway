@@ -1,0 +1,1250 @@
+//! End-to-end HTTP Binary Protobuf & JSON integration tests for:
+//! - US 23/5 & 24/5 Extended/Overnight Market Hours (`GET /v1/clock` & `POST /rpc` `GetClock`)
+//! - `Asset.overnight_tradable` (Protobuf tag 13) across PaperSim, Alpaca, and Robinhood
+//! - Session-aware Common Layer policy enforcement during Overnight, Pre-Market, Maintenance Break, and Closed
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{DateTime, Utc};
+use gateway_core::proto::{
+    decode_proto, encode_proto, DecimalValue, PluginRpcRequest, PluginRpcRequestPayload,
+    PluginRpcResponse, PluginRpcResponsePayload, ProtoAsset, ProtoAssetClass, ProtoGatewayRpcError,
+    ProtoGetClockRequest, ProtoMarketClock, ProtoOrder, ProtoOrderSide, ProtoOrderType,
+    ProtoPositionIntent, ProtoQuotesResponse, ProtoSubmitOrderRequest, ProtoTimeInForce,
+    CONTENT_TYPE_PROTOBUF,
+};
+use gateway_core::{ExecutionEnvironment, FixedDecimal, LiveSafetyLocks, SecretString};
+use gateway_plugin_sdk::{BrokerPlugin, PluginRegistry, PLUGIN_PROTOCOL_VERSION};
+use gateway_server::{build_router, GatewayServerConfig, GatewayState};
+use plugin_alpaca::{AlpacaCredentials, AlpacaPlugin, AlpacaPluginConfig};
+use plugin_papersim::PaperSimPlugin;
+use plugin_robinhood::{RobinhoodAuth, RobinhoodPlugin, RobinhoodPluginConfig};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tempfile::tempdir;
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+fn parse_utc(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw)
+        .expect("valid RFC3339 timestamp")
+        .with_timezone(&Utc)
+}
+
+#[tokio::test]
+async fn get_clock_and_asset_overnight_tag13_binary_protobuf_and_json_e2e() {
+    let dir = tempdir().unwrap();
+    let papersim = Arc::new(PaperSimPlugin::new(FixedDecimal::from_i64(100_000).unwrap()));
+    // Sunday 21:41:50 ET == 2026-12-07T02:41:50Z
+    papersim
+        .set_clock_utc(Some(parse_utc("2026-12-07T02:41:50Z")))
+        .await;
+    papersim.set_overnight_tradable("ILLIQ", false).await;
+
+    let registry = PluginRegistry::new("papersim");
+    registry.register(papersim).unwrap();
+
+    let mut cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
+    cfg.auth_token = Some(SecretString::new("clock-e2e-bearer-token-987654321"));
+    let state = GatewayState::new(cfg, registry).unwrap();
+
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let tok = "clock-e2e-bearer-token-987654321";
+
+    // 1. Unauthenticated GET /v1/clock MUST be rejected with 401.
+    assert_eq!(
+        http.get(format!("{base}/v1/clock"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // 2. Authenticated Binary Protobuf GET /v1/clock with strict security headers.
+    let clock_proto_resp = http
+        .get(format!("{base}/v1/clock"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clock_proto_resp.status(), 200);
+    assert_eq!(
+        clock_proto_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some(CONTENT_TYPE_PROTOBUF)
+    );
+    assert_eq!(
+        clock_proto_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        clock_proto_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let clock_proto: ProtoMarketClock =
+        decode_proto(&clock_proto_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(clock_proto.timestamp_utc, "2026-12-07T02:41:50Z");
+    assert!(!clock_proto.is_open);
+    assert_eq!(clock_proto.next_open_utc, "2026-12-07T14:30:00Z");
+    assert_eq!(clock_proto.next_close_utc, "2026-12-07T21:00:00Z");
+    assert_eq!(clock_proto.session_phase, "overnight");
+    assert!(clock_proto.can_trade_equities);
+    assert!(!clock_proto.can_trade_options);
+    assert!(clock_proto.is_extended_hours);
+    assert_eq!(clock_proto.schedule_mode, "23_5");
+
+    // 3. Authenticated JSON GET /v1/clock matches field-for-field.
+    let clock_json_resp = http
+        .get(format!("{base}/v1/clock"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clock_json_resp.status(), 200);
+    assert_eq!(
+        clock_json_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        clock_json_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let clock_json: Value = clock_json_resp.json().await.unwrap();
+    assert_eq!(clock_json["session_phase"], "overnight");
+    assert_eq!(clock_json["is_open"], false);
+    assert_eq!(clock_json["can_trade_equities"], true);
+    assert_eq!(clock_json["can_trade_options"], false);
+    assert_eq!(clock_json["is_extended_hours"], true);
+    assert_eq!(clock_json["schedule_mode"], "23_5");
+
+    // 4. Binary Protobuf POST /rpc GetClock round-trip.
+    let rpc_req = PluginRpcRequest {
+        protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
+        request_id: 505,
+        plugin_id: "papersim".to_string(),
+        payload: Some(PluginRpcRequestPayload::GetClock(ProtoGetClockRequest {})),
+    };
+    let rpc_resp_raw = http
+        .post(format!("{base}/rpc"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("Content-Type", CONTENT_TYPE_PROTOBUF)
+        .body(encode_proto(&rpc_req))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rpc_resp_raw.status(), 200);
+    let rpc_resp: PluginRpcResponse = decode_proto(&rpc_resp_raw.bytes().await.unwrap()).unwrap();
+    assert_eq!(rpc_resp.request_id, 505);
+    match rpc_resp.payload {
+        Some(PluginRpcResponsePayload::Clock(resp)) => {
+            assert_eq!(resp.clock, Some(clock_proto));
+        }
+        other => panic!("expected Clock RPC payload, got {other:?}"),
+    }
+
+    // 5. Binary Protobuf GET /v1/assets/BRK.B tag-13 overnight_tradable round-trip!
+    let brk_resp = http
+        .get(format!("{base}/v1/assets/BRK.B"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(brk_resp.status(), 200);
+    let brk_proto: ProtoAsset = decode_proto(&brk_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(brk_proto.symbol, "BRK-B");
+    assert_eq!(brk_proto.broker_symbol, "BRK.B");
+    assert!(brk_proto.overnight_tradable);
+
+    // Standard equities default to overnight_tradable=true; overridden ticker & options are false.
+    for sym in ["SPY", "NVDA", "MSFT", "AAPL", "SHY", "V", "XLP", "SOXL"] {
+        let resp = http
+            .get(format!("{base}/v1/assets/{sym}"))
+            .header("Authorization", format!("Bearer {tok}"))
+            .header("Accept", CONTENT_TYPE_PROTOBUF)
+            .send()
+            .await
+            .unwrap();
+        let asset: ProtoAsset = decode_proto(&resp.bytes().await.unwrap()).unwrap();
+        assert!(asset.overnight_tradable, "{sym} should be overnight_tradable");
+    }
+
+    let illiq_resp = http
+        .get(format!("{base}/v1/assets/ILLIQ"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .send()
+        .await
+        .unwrap();
+    let illiq: ProtoAsset = decode_proto(&illiq_resp.bytes().await.unwrap()).unwrap();
+    assert!(!illiq.overnight_tradable);
+
+    let opt_resp = http
+        .get(format!("{base}/v1/assets/NVDA261218C00140000"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .send()
+        .await
+        .unwrap();
+    let opt: ProtoAsset = decode_proto(&opt_resp.bytes().await.unwrap()).unwrap();
+    assert!(!opt.overnight_tradable);
+}
+
+#[tokio::test]
+async fn overnight_and_maintenance_break_policy_enforcement_http_protobuf_e2e() {
+    let dir = tempdir().unwrap();
+    let papersim = Arc::new(PaperSimPlugin::new(FixedDecimal::from_i64(100_000).unwrap()));
+    // Sunday 21:41:50 ET == overnight
+    papersim
+        .set_clock_utc(Some(parse_utc("2026-12-07T02:41:50Z")))
+        .await;
+    papersim.set_overnight_tradable("NONOVN", false).await;
+
+    let registry = PluginRegistry::new("papersim");
+    registry.register(papersim.clone()).unwrap();
+
+    let mut cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
+    cfg.enforce_market_hours = true;
+    // Explicit opt-out so this test exercises overnight extended-hours equity entry rules.
+    cfg.risk_policy.require_bracket_on_entry = false;
+    let state = GatewayState::new(cfg, registry).unwrap();
+
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+
+    // 1. Overnight BRK.B LIMIT + DAY + whole shares + extended_hours=true -> 201 Created & filled!
+    let ok_req = ProtoSubmitOrderRequest {
+        symbol: "BRK.B".to_string(),
+        side: ProtoOrderSide::Buy as i32,
+        order_type: ProtoOrderType::Limit as i32,
+        time_in_force: ProtoTimeInForce::Day as i32,
+        qty: Some(DecimalValue::from(FixedDecimal::from_i64(5).unwrap())),
+        limit_price: Some(DecimalValue::from(FixedDecimal::from_i64(455).unwrap())),
+        extended_hours: true,
+        client_order_id: "ovn-brk-ok-1".to_string(),
+        ..Default::default()
+    };
+    let ok_resp = http
+        .post(format!("{base}/v1/orders"))
+        .header("Content-Type", CONTENT_TYPE_PROTOBUF)
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .body(encode_proto(&ok_req))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), 201);
+    let filled_ord: ProtoOrder = decode_proto(&ok_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(filled_ord.symbol, "BRK-B");
+    assert_eq!(filled_ord.broker_symbol, "BRK.B");
+    assert!(filled_ord.extended_hours);
+    assert_eq!(filled_ord.raw_status, "filled");
+
+    // 2. Non-overnight equity -> 422 rejected with overnight_not_tradable!
+    let non_ovn_req = ProtoSubmitOrderRequest {
+        symbol: "NONOVN".to_string(),
+        side: ProtoOrderSide::Buy as i32,
+        order_type: ProtoOrderType::Limit as i32,
+        time_in_force: ProtoTimeInForce::Day as i32,
+        qty: Some(DecimalValue::from(FixedDecimal::from_i64(2).unwrap())),
+        limit_price: Some(DecimalValue::from(FixedDecimal::from_i64(50).unwrap())),
+        extended_hours: true,
+        client_order_id: "ovn-nonovn-reject".to_string(),
+        ..Default::default()
+    };
+    let r_non_ovn = http
+        .post(format!("{base}/v1/orders"))
+        .header("Content-Type", CONTENT_TYPE_PROTOBUF)
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .body(encode_proto(&non_ovn_req))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_non_ovn.status(), 422);
+    let err_non_ovn: ProtoGatewayRpcError = decode_proto(&r_non_ovn.bytes().await.unwrap()).unwrap();
+    assert!(
+        err_non_ovn.message.contains("overnight_not_tradable"),
+        "unexpected error: {}",
+        err_non_ovn.message
+    );
+
+    // 3. Option during overnight -> 422 rejected with options_regular_hours_only!
+    let opt_req = ProtoSubmitOrderRequest {
+        symbol: "NVDA261218C00140000".to_string(),
+        asset_class: ProtoAssetClass::UsOption as i32,
+        side: ProtoOrderSide::Buy as i32,
+        order_type: ProtoOrderType::Limit as i32,
+        time_in_force: ProtoTimeInForce::Day as i32,
+        qty: Some(DecimalValue::from(FixedDecimal::from_i64(1).unwrap())),
+        limit_price: Some(DecimalValue::from(FixedDecimal::from_i64(5).unwrap())),
+        extended_hours: false,
+        client_order_id: "ovn-opt-reject".to_string(),
+        ..Default::default()
+    };
+    let r_opt = http
+        .post(format!("{base}/v1/orders"))
+        .header("Content-Type", CONTENT_TYPE_PROTOBUF)
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .body(encode_proto(&opt_req))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_opt.status(), 422);
+    let err_opt: ProtoGatewayRpcError = decode_proto(&r_opt.bytes().await.unwrap()).unwrap();
+    assert!(
+        err_opt.message.contains("options_regular_hours_only"),
+        "unexpected error: {}",
+        err_opt.message
+    );
+
+    // 4. Fractional qty during overnight -> 422 rejected!
+    let frac_req = ProtoSubmitOrderRequest {
+        symbol: "BRK.B".to_string(),
+        side: ProtoOrderSide::Buy as i32,
+        order_type: ProtoOrderType::Limit as i32,
+        time_in_force: ProtoTimeInForce::Day as i32,
+        qty: Some(DecimalValue::from(
+            FixedDecimal::from_str_exact("1.5").unwrap(),
+        )),
+        limit_price: Some(DecimalValue::from(FixedDecimal::from_i64(455).unwrap())),
+        extended_hours: true,
+        client_order_id: "ovn-frac-reject".to_string(),
+        ..Default::default()
+    };
+    let r_frac = http
+        .post(format!("{base}/v1/orders"))
+        .header("Content-Type", CONTENT_TYPE_PROTOBUF)
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .body(encode_proto(&frac_req))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_frac.status(), 422);
+
+    // 5. Market order during overnight -> 422 rejected!
+    let mkt_req = ProtoSubmitOrderRequest {
+        symbol: "BRK.B".to_string(),
+        side: ProtoOrderSide::Buy as i32,
+        order_type: ProtoOrderType::Market as i32,
+        time_in_force: ProtoTimeInForce::Day as i32,
+        qty: Some(DecimalValue::from(FixedDecimal::from_i64(2).unwrap())),
+        reference_price: Some(DecimalValue::from(FixedDecimal::from_i64(450).unwrap())),
+        extended_hours: true,
+        client_order_id: "ovn-mkt-reject".to_string(),
+        ..Default::default()
+    };
+    let r_mkt = http
+        .post(format!("{base}/v1/orders"))
+        .header("Content-Type", CONTENT_TYPE_PROTOBUF)
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .body(encode_proto(&mkt_req))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mkt.status(), 422);
+
+    // 6. Switch clock to Daily Maintenance Break (Mon 20:30 ET == 2026-12-08T01:30:00Z)
+    papersim
+        .set_clock_utc(Some(parse_utc("2026-12-08T01:30:00Z")))
+        .await;
+
+    let mb_open_req = ProtoSubmitOrderRequest {
+        symbol: "BRK.B".to_string(),
+        side: ProtoOrderSide::Buy as i32,
+        order_type: ProtoOrderType::Limit as i32,
+        time_in_force: ProtoTimeInForce::Day as i32,
+        qty: Some(DecimalValue::from(FixedDecimal::from_i64(1).unwrap())),
+        limit_price: Some(DecimalValue::from(FixedDecimal::from_i64(455).unwrap())),
+        extended_hours: true,
+        client_order_id: "mb-open-reject".to_string(),
+        ..Default::default()
+    };
+    let r_mb = http
+        .post(format!("{base}/v1/orders"))
+        .header("Content-Type", CONTENT_TYPE_PROTOBUF)
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .body(encode_proto(&mb_open_req))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mb.status(), 422);
+    let err_mb: ProtoGatewayRpcError = decode_proto(&r_mb.bytes().await.unwrap()).unwrap();
+    assert!(
+        err_mb.message.contains("market_closed"),
+        "unexpected error: {}",
+        err_mb.message
+    );
+
+    // Strictly risk-reducing close of held 5 BRK-B shares during maintenance break -> 201 Created!
+    let mb_close_req = ProtoSubmitOrderRequest {
+        symbol: "BRK-B".to_string(),
+        side: ProtoOrderSide::Sell as i32,
+        order_type: ProtoOrderType::Limit as i32,
+        time_in_force: ProtoTimeInForce::Day as i32,
+        qty: Some(DecimalValue::from(FixedDecimal::from_i64(2).unwrap())),
+        limit_price: Some(DecimalValue::from(FixedDecimal::from_i64(445).unwrap())),
+        extended_hours: false,
+        position_intent: ProtoPositionIntent::SellToClose as i32,
+        client_order_id: "mb-close-ok".to_string(),
+        ..Default::default()
+    };
+    let r_mb_close = http
+        .post(format!("{base}/v1/orders"))
+        .header("Content-Type", CONTENT_TYPE_PROTOBUF)
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .body(encode_proto(&mb_close_req))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mb_close.status(), 201);
+}
+
+#[derive(Default)]
+struct AlpacaOvernightMock {
+    submitted_orders: Vec<Value>,
+}
+
+async fn spawn_alpaca_overnight_mock() -> (String, Arc<Mutex<AlpacaOvernightMock>>) {
+    let st = Arc::new(Mutex::new(AlpacaOvernightMock::default()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let app = Router::new()
+        .route(
+            "/v2/clock",
+            get(|| async {
+                Json(json!({
+                    "timestamp": "2026-12-06T21:41:50-05:00",
+                    "is_open": false,
+                    "next_open": "2026-12-07T09:30:00-05:00",
+                    "next_close": "2026-12-07T16:00:00-05:00"
+                }))
+            }),
+        )
+        .route(
+            "/v2/account",
+            get(|| async {
+                Json(json!({
+                    "id": "paper-acct",
+                    "account_number": "PA77889900",
+                    "status": "ACTIVE",
+                    "currency": "USD",
+                    "cash": "50000.00",
+                    "buying_power": "100000.00",
+                    "non_marginable_buying_power": "50000.00",
+                    "equity": "100000.00",
+                    "last_equity": "100000.00",
+                    "options_trading_level": 2,
+                    "shorting_enabled": true,
+                    "trading_blocked": false,
+                    "account_blocked": false,
+                    "trade_suspended_by_user": false
+                }))
+            }),
+        )
+        .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/orders:by_client_order_id",
+            get(|| async { (StatusCode::NOT_FOUND, Json(json!({"message": "not found"}))) }),
+        )
+        .route(
+            "/v2/assets/{sym}",
+            get(|Path(sym): Path<String>| async move {
+                match sym.as_str() {
+                    "BRK.B" => Json(json!({
+                        "symbol": "BRK.B",
+                        "class": "us_equity",
+                        "name": "Berkshire Hathaway B",
+                        "exchange": "NYSE",
+                        "status": "active",
+                        "tradable": true,
+                        "marginable": true,
+                        "shortable": true,
+                        "easy_to_borrow": true,
+                        "fractionable": true,
+                        "overnight_tradable": true
+                    })),
+                    "SPY" => Json(json!({
+                        "symbol": "SPY",
+                        "class": "us_equity",
+                        "name": "SPDR S&P 500",
+                        "exchange": "ARCA",
+                        "status": "active",
+                        "tradable": true,
+                        "marginable": true,
+                        "shortable": true,
+                        "easy_to_borrow": true,
+                        "fractionable": true,
+                        "attributes": ["overnight_tradable"]
+                    })),
+                    other => Json(json!({
+                        "symbol": other,
+                        "class": "us_equity",
+                        "name": other,
+                        "exchange": "NASDAQ",
+                        "status": "active",
+                        "tradable": true,
+                        "marginable": true,
+                        "shortable": false,
+                        "easy_to_borrow": false,
+                        "fractionable": false,
+                        "overnight_tradable": false
+                    })),
+                }
+            }),
+        )
+        .route(
+            "/v2/orders",
+            post(
+                |State(mock): State<Arc<Mutex<AlpacaOvernightMock>>>, Json(body): Json<Value>| async move {
+                    mock.lock().await.submitted_orders.push(body.clone());
+                    Json(json!({
+                        "id": "alpaca-ovn-1",
+                        "client_order_id": body["client_order_id"],
+                        "symbol": body["symbol"],
+                        "asset_class": "us_equity",
+                        "side": body["side"],
+                        "type": body["type"],
+                        "time_in_force": body["time_in_force"],
+                        "qty": body["qty"],
+                        "filled_qty": "0",
+                        "limit_price": body["limit_price"],
+                        "extended_hours": body["extended_hours"],
+                        "status": "accepted"
+                    }))
+                },
+            ),
+        )
+        .with_state(st.clone());
+
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), st)
+}
+
+#[tokio::test]
+async fn alpaca_clock_merge_and_overnight_asset_gate_e2e() {
+    let (alpaca_url, alpaca_mock) = spawn_alpaca_overnight_mock().await;
+    let dir = tempdir().unwrap();
+
+    let creds = AlpacaCredentials::new(
+        ExecutionEnvironment::Paper,
+        "PKOVERNIGHTTEST123456",
+        "paper_secret_overnight_test",
+    )
+    .unwrap();
+    let alpaca_cfg = AlpacaPluginConfig::new(
+        ExecutionEnvironment::Paper,
+        creds,
+        LiveSafetyLocks::default(),
+    )
+    .with_loopback_url(&alpaca_url);
+    let alpaca = Arc::new(AlpacaPlugin::new(alpaca_cfg).unwrap());
+
+    let registry = PluginRegistry::new("alpaca");
+    registry.register(alpaca).unwrap();
+
+    let mut cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
+    cfg.enforce_market_hours = true;
+    // Explicit opt-out so this test exercises Alpaca overnight extended-hours equity entries.
+    cfg.risk_policy.require_bracket_on_entry = false;
+    let state = GatewayState::new(cfg, registry).unwrap();
+
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+
+    // 1. GET /v1/clock queries Alpaca /v2/clock and merges with deterministic 23/5!
+    let clock_resp = http
+        .get(format!("{base}/v1/clock"))
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clock_resp.status(), 200);
+    let clock: ProtoMarketClock = decode_proto(&clock_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(clock.timestamp_utc, "2026-12-07T02:41:50Z");
+    assert_eq!(clock.session_phase, "overnight");
+    assert!(!clock.is_open);
+    assert!(clock.can_trade_equities);
+    assert!(!clock.can_trade_options);
+    assert!(clock.is_extended_hours);
+
+    // 2. BRK.B (explicit overnight_tradable) & SPY (attributes) both map to overnight_tradable=true.
+    for sym in ["BRK.B", "SPY"] {
+        let r = http
+            .get(format!("{base}/v1/assets/{sym}"))
+            .header("Accept", CONTENT_TYPE_PROTOBUF)
+            .send()
+            .await
+            .unwrap();
+        let a: ProtoAsset = decode_proto(&r.bytes().await.unwrap()).unwrap();
+        assert!(a.overnight_tradable, "{sym} should be overnight_tradable");
+    }
+
+    // 3. NONOVN is rejected at Layer 1 BEFORE reaching Alpaca /v2/orders!
+    let r_bad = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "NONOVN",
+            "side": "buy",
+            "order_type": "limit",
+            "time_in_force": "day",
+            "qty": "2",
+            "limit_price": "100.00",
+            "extended_hours": true,
+            "client_order_id": "alp-nonovn-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status(), 422);
+    assert!(alpaca_mock.lock().await.submitted_orders.is_empty());
+
+    // 4. BRK-B LIMIT+DAY+extended_hours=true passes Layer 1 and reaches Alpaca as BRK.B!
+    let r_ok = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "BRK-B",
+            "side": "buy",
+            "order_type": "limit",
+            "time_in_force": "day",
+            "qty": "3",
+            "limit_price": "455.00",
+            "extended_hours": true,
+            "client_order_id": "alp-brk-ovn-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), 201);
+    let submitted = alpaca_mock.lock().await.submitted_orders.clone();
+    assert_eq!(submitted.len(), 1);
+    assert_eq!(submitted[0]["symbol"], "BRK.B");
+    assert_eq!(submitted[0]["extended_hours"], true);
+}
+
+#[tokio::test]
+async fn robinhood_maps_24h_overnight_tradable_and_deterministic_23_5_clock() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let base_for_route = base_url.clone();
+
+    let app = Router::new().route(
+        "/instruments/",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let base = base_for_route.clone();
+            async move {
+                let sym = params.get("symbol").cloned().unwrap_or_default();
+                let all_day = if sym == "BRK.B" {
+                    "tradable"
+                } else {
+                    "untradable"
+                };
+                Json(json!({
+                    "results": [{
+                        "url": format!("{base}/instruments/{sym}/"),
+                        "symbol": sym,
+                        "name": format!("{sym} Equity"),
+                        "state": "active",
+                        "tradeable": true,
+                        "fractional_tradability": "tradable",
+                        "all_day_tradability": all_day,
+                        "market": "XNYS"
+                    }]
+                }))
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let cfg = RobinhoodPluginConfig::new(
+        ExecutionEnvironment::Paper,
+        RobinhoodAuth::oauth("rh-test-oauth-token-123456").unwrap(),
+        LiveSafetyLocks::default(),
+    )
+    .with_loopback_url(&base_url);
+    let rh = RobinhoodPlugin::new(cfg).unwrap();
+
+    let brk = rh.get_asset("BRK-B").await.unwrap();
+    assert_eq!(brk.symbol, "BRK-B");
+    assert_eq!(brk.broker_symbol, "BRK.B");
+    assert!(brk.overnight_tradable);
+
+    let illiq = rh.get_asset("ILLIQ").await.unwrap();
+    assert!(!illiq.overnight_tradable);
+
+    let clock = rh.get_clock().await.unwrap();
+    assert_eq!(clock.schedule_mode, "23_5");
+    assert!(!clock.timestamp_utc.is_empty());
+    assert!(!clock.next_open_utc.is_empty());
+    assert!(!clock.next_close_utc.is_empty());
+}
+
+#[tokio::test]
+async fn order_replace_enforces_overnight_and_maintenance_break_policy_e2e() {
+    let dir = tempdir().unwrap();
+    let papersim = Arc::new(PaperSimPlugin::new(FixedDecimal::from_i64(100_000).unwrap()));
+    // Start in Regular Trading Hours (Mon 11:00 ET == 2026-12-07T16:00:00Z)
+    papersim
+        .set_clock_utc(Some(parse_utc("2026-12-07T16:00:00Z")))
+        .await;
+
+    let registry = PluginRegistry::new("papersim");
+    registry.register(papersim.clone()).unwrap();
+
+    let mut cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
+    cfg.enforce_market_hours = true;
+    // Explicit opt-out so this test exercises regular vs overnight simple order replace rules.
+    cfg.risk_policy.require_bracket_on_entry = false;
+    let state = GatewayState::new(cfg, registry).unwrap();
+
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+
+    // 1. Place a passive regular-hours order (extended_hours=false, Limit below mark $450 -> rests)
+    let r_reg: Value = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "BRK.B",
+            "side": "buy",
+            "order_type": "limit",
+            "time_in_force": "day",
+            "qty": "4",
+            "limit_price": "430.00",
+            "extended_hours": false,
+            "client_order_id": "reg-rest-1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reg_order_id = r_reg["id"].as_str().unwrap().to_string();
+
+    // 2. Transition clock to Sunday Overnight (21:41 ET == 2026-12-07T02:41:50Z)
+    papersim
+        .set_clock_utc(Some(parse_utc("2026-12-07T02:41:50Z")))
+        .await;
+
+    // Attempting to PATCH the regular-hours (extended_hours=false) order during overnight -> 422!
+    let patch_reg_in_ovn = http
+        .patch(format!("{base}/v1/orders/{reg_order_id}"))
+        .json(&json!({ "limit_price": "432.00" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_reg_in_ovn.status(), 422);
+    let patch_reg_body: Value = patch_reg_in_ovn.json().await.unwrap();
+    assert!(
+        patch_reg_body["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("extended_hours_required"),
+        "unexpected detail: {patch_reg_body}"
+    );
+
+    // 3. Place a passive overnight order (extended_hours=true, Limit $440 < mark $450 -> rests)
+    let r_ovn: Value = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "BRK.B",
+            "side": "buy",
+            "order_type": "limit",
+            "time_in_force": "day",
+            "qty": "4",
+            "limit_price": "440.00",
+            "extended_hours": true,
+            "client_order_id": "ovn-rest-1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ovn_order_id = r_ovn["id"].as_str().unwrap().to_string();
+
+    // Replacing overnight order to GTC -> 422 extended_hours_day_only!
+    let patch_gtc = http
+        .patch(format!("{base}/v1/orders/{ovn_order_id}"))
+        .json(&json!({ "time_in_force": "gtc" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_gtc.status(), 422);
+    let patch_gtc_body: Value = patch_gtc.json().await.unwrap();
+    assert!(patch_gtc_body["detail"]
+        .as_str()
+        .unwrap_or("")
+        .contains("extended_hours_day_only"));
+
+    // Replacing overnight order to fractional qty -> 422 extended_hours_whole_shares!
+    let patch_frac = http
+        .patch(format!("{base}/v1/orders/{ovn_order_id}"))
+        .json(&json!({ "qty": "2.5" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_frac.status(), 422);
+    let patch_frac_body: Value = patch_frac.json().await.unwrap();
+    assert!(patch_frac_body["detail"]
+        .as_str()
+        .unwrap_or("")
+        .contains("extended_hours_whole_shares"));
+
+    // Valid overnight limit price tweak -> 200 OK!
+    let patch_ok = http
+        .patch(format!("{base}/v1/orders/{ovn_order_id}"))
+        .json(&json!({ "limit_price": "442.00" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_ok.status(), 200);
+    let replaced: Value = patch_ok.json().await.unwrap();
+    let replaced_id = replaced["id"].as_str().unwrap().to_string();
+    assert_eq!(replaced["limit_price"], "442");
+
+    // 4. Switch to Maintenance Break (Mon 20:30 ET == 2026-12-08T01:30:00Z):
+    //    replacing an opening order MUST be rejected with market_closed!
+    papersim
+        .set_clock_utc(Some(parse_utc("2026-12-08T01:30:00Z")))
+        .await;
+    let patch_mb = http
+        .patch(format!("{base}/v1/orders/{replaced_id}"))
+        .json(&json!({ "limit_price": "443.00" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_mb.status(), 422);
+    let patch_mb_body: Value = patch_mb.json().await.unwrap();
+    assert!(patch_mb_body["detail"]
+        .as_str()
+        .unwrap_or("")
+        .contains("market_closed"));
+}
+
+#[tokio::test]
+async fn alpaca_clock_and_overnight_asset_lookup_failures_fail_closed_e2e() {
+    let fail_clock_503 = Arc::new(Mutex::new(true));
+    let submitted_count = Arc::new(Mutex::new(0usize));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let app = Router::new()
+        .route(
+            "/v2/clock",
+            get({
+                let fail = fail_clock_503.clone();
+                move || {
+                    let fail = fail.clone();
+                    async move {
+                        if *fail.lock().await {
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({"message": "upstream clock unavailable"})),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "timestamp": "2026-12-06T21:41:50-05:00",
+                                    "is_open": false,
+                                    "next_open": "2026-12-07T09:30:00-05:00",
+                                    "next_close": "2026-12-07T16:00:00-05:00"
+                                })),
+                            )
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v2/account",
+            get(|| async {
+                Json(json!({
+                    "id": "paper-acct-fc",
+                    "account_number": "PA99887766",
+                    "status": "ACTIVE",
+                    "currency": "USD",
+                    "cash": "50000.00",
+                    "buying_power": "100000.00",
+                    "equity": "100000.00",
+                    "shorting_enabled": true,
+                    "trading_blocked": false,
+                    "account_blocked": false,
+                    "trade_suspended_by_user": false
+                }))
+            }),
+        )
+        .route("/v2/positions", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/orders:by_client_order_id",
+            get(|| async { (StatusCode::NOT_FOUND, Json(json!({"message": "not found"}))) }),
+        )
+        .route(
+            "/v2/assets/{sym}",
+            get(|Path(sym): Path<String>| async move {
+                if sym == "FLAKY" {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"message": "asset endpoint 503"})),
+                    )
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({"message": format!("asset {sym} not found")})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v2/orders",
+            post({
+                let cnt = submitted_count.clone();
+                move || {
+                    let cnt = cnt.clone();
+                    async move {
+                        *cnt.lock().await += 1;
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"message": "should never reach broker"})),
+                        )
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let dir = tempdir().unwrap();
+    let creds = AlpacaCredentials::new(
+        ExecutionEnvironment::Paper,
+        "PKFAILCLOSEDTEST1234",
+        "secret_fail_closed",
+    )
+    .unwrap();
+    let alpaca = Arc::new(
+        AlpacaPlugin::new(
+            AlpacaPluginConfig::new(
+                ExecutionEnvironment::Paper,
+                creds,
+                LiveSafetyLocks::default(),
+            )
+            .with_loopback_url(format!("http://{addr}")),
+        )
+        .unwrap(),
+    );
+
+    let registry = PluginRegistry::new("alpaca");
+    registry.register(alpaca).unwrap();
+    let mut cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
+    cfg.enforce_market_hours = true;
+    let state = GatewayState::new(cfg, registry).unwrap();
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", gw_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(gw_listener, build_router(state)).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+
+    // 1. When Alpaca /v2/clock returns 503, gateway MUST fail closed with 503 (NOT fall back to wall clock!)
+    let r_clock_503 = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "BRK-B",
+            "side": "buy",
+            "order_type": "limit",
+            "time_in_force": "day",
+            "qty": "1",
+            "limit_price": "450.00",
+            "extended_hours": true,
+            "client_order_id": "fc-clock-503"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_clock_503.status(), 503);
+
+    // 2. Restore /v2/clock to overnight: missing asset (404) MUST fail closed with 422 overnight_not_tradable!
+    *fail_clock_503.lock().await = false;
+    let r_asset_404 = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "MISSING",
+            "side": "buy",
+            "order_type": "limit",
+            "time_in_force": "day",
+            "qty": "1",
+            "limit_price": "50.00",
+            "extended_hours": true,
+            "client_order_id": "fc-asset-404"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_asset_404.status(), 422);
+    let body_404: Value = r_asset_404.json().await.unwrap();
+    assert!(
+        body_404["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("overnight_not_tradable"),
+        "unexpected body: {body_404}"
+    );
+
+    // 3. Asset lookup 503 during overnight -> 503 unavailable (fail closed)!
+    let r_asset_503 = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "FLAKY",
+            "side": "buy",
+            "order_type": "limit",
+            "time_in_force": "day",
+            "qty": "1",
+            "limit_price": "50.00",
+            "extended_hours": true,
+            "client_order_id": "fc-asset-503"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_asset_503.status(), 503);
+
+    assert_eq!(*submitted_count.lock().await, 0);
+}
+
+#[test]
+fn quantvibe_agent_wire_compatibility_proto_tags_round_trip() {
+    // Mirrors quantvibe-agent's 4-field MarketClockProto (tags 1..=4) to guarantee forward/backward wire parity.
+    #[derive(Clone, PartialEq, Eq, prost::Message)]
+    struct AgentLegacyMarketClockProto {
+        #[prost(string, tag = "1")]
+        timestamp_utc: String,
+        #[prost(bool, tag = "2")]
+        is_open: bool,
+        #[prost(string, tag = "3")]
+        next_open_utc: String,
+        #[prost(string, tag = "4")]
+        next_close_utc: String,
+    }
+
+    // Mirrors quantvibe-agent's Asset (tags 1..=12) before tag 13 adoption.
+    #[derive(Clone, PartialEq, Eq, prost::Message)]
+    struct AgentLegacyAssetProto {
+        #[prost(string, tag = "1")]
+        symbol: String,
+        #[prost(string, tag = "2")]
+        broker_symbol: String,
+        #[prost(bool, tag = "8")]
+        tradable: bool,
+        #[prost(bool, tag = "12")]
+        fractionable: bool,
+    }
+
+    let gw_clock = ProtoMarketClock {
+        timestamp_utc: "2026-12-07T02:41:50Z".to_string(),
+        is_open: false,
+        next_open_utc: "2026-12-07T14:30:00Z".to_string(),
+        next_close_utc: "2026-12-07T21:00:00Z".to_string(),
+        session_phase: "overnight".to_string(),
+        can_trade_equities: true,
+        can_trade_options: false,
+        is_extended_hours: true,
+        schedule_mode: "23_5".to_string(),
+    };
+    let clock_bytes = encode_proto(&gw_clock);
+    let legacy_decoded: AgentLegacyMarketClockProto = decode_proto(&clock_bytes).unwrap();
+    assert_eq!(legacy_decoded.timestamp_utc, "2026-12-07T02:41:50Z");
+    assert!(!legacy_decoded.is_open);
+    assert_eq!(legacy_decoded.next_open_utc, "2026-12-07T14:30:00Z");
+    assert_eq!(legacy_decoded.next_close_utc, "2026-12-07T21:00:00Z");
+
+    let gw_asset = ProtoAsset {
+        symbol: "BRK-B".to_string(),
+        broker_symbol: "BRK.B".to_string(),
+        asset_class: ProtoAssetClass::UsEquity as i32,
+        tradable: true,
+        fractionable: true,
+        overnight_tradable: true,
+        ..Default::default()
+    };
+    let asset_bytes = encode_proto(&gw_asset);
+    let legacy_asset: AgentLegacyAssetProto = decode_proto(&asset_bytes).unwrap();
+    assert_eq!(legacy_asset.symbol, "BRK-B");
+    assert_eq!(legacy_asset.broker_symbol, "BRK.B");
+    assert!(legacy_asset.tradable);
+    assert!(legacy_asset.fractionable);
+
+    // Decoding an older 12-field Asset without tag 13 cleanly defaults overnight_tradable=false.
+    let old_bytes = encode_proto(&legacy_asset);
+    let gw_from_old: ProtoAsset = decode_proto(&old_bytes).unwrap();
+    assert_eq!(gw_from_old.symbol, "BRK-B");
+    assert!(!gw_from_old.overnight_tradable);
+}
+
+#[tokio::test]
+async fn get_latest_quotes_alpaca_binary_protobuf_and_json_e2e() {
+    let mock_alpaca = Router::new().route(
+        "/v2/stocks/quotes/latest",
+        get(|Query(params): Query<HashMap<String, String>>| async move {
+            let syms = params.get("symbols").cloned().unwrap_or_default();
+            assert!(syms.contains("BRK.B"), "expected BRK.B wire symbol, got {syms}");
+            assert!(syms.contains("NVDA"), "expected NVDA wire symbol, got {syms}");
+            Json(json!({
+                "quotes": {
+                    "BRK.B": {
+                        "bp": 510.20,
+                        "ap": 510.40,
+                        "t": "2026-12-07T09:10:00Z"
+                    },
+                    "NVDA": {
+                        "bp": 141.50,
+                        "ap": 141.60,
+                        "t": "2026-12-07T09:10:05Z"
+                    }
+                }
+            }))
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_base = format!("http://{}", mock_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(mock_listener, mock_alpaca).await.unwrap();
+    });
+
+    let dir = tempdir().unwrap();
+    let creds = AlpacaCredentials::new(
+        ExecutionEnvironment::Paper,
+        "PK1234567890ABCDEFGH",
+        "mock-alpaca-secret-0123456789",
+    )
+    .unwrap();
+    let alpaca_cfg = AlpacaPluginConfig::new(
+        ExecutionEnvironment::Paper,
+        creds,
+        LiveSafetyLocks::default(),
+    )
+    .with_loopback_url(&mock_base);
+    let alpaca = Arc::new(AlpacaPlugin::new(alpaca_cfg).unwrap());
+
+    let registry = PluginRegistry::new("alpaca");
+    registry.register(alpaca).unwrap();
+
+    let mut cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
+    cfg.auth_token = Some(SecretString::new("quotes-e2e-bearer-token-987654321"));
+    let state = GatewayState::new(cfg, registry).unwrap();
+
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let tok = "quotes-e2e-bearer-token-987654321";
+
+    // 1. Unauthenticated MUST be 401.
+    assert_eq!(
+        http.get(format!("{base}/v1/quotes/latest?symbols=BRK-B,NVDA"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // 2. Binary Protobuf response matches quant-agent QuoteProto tags 1..5.
+    let pb_resp = http
+        .get(format!("{base}/v1/quotes/latest?symbols=BRK-B,NVDA"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pb_resp.status(), 200);
+    let decoded: ProtoQuotesResponse = decode_proto(&pb_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(decoded.quotes.len(), 2);
+    let brk = decoded
+        .quotes
+        .iter()
+        .find(|q| q.symbol == "BRK-B")
+        .expect("canonical BRK-B quote");
+    assert_eq!(brk.timestamp_utc, "2026-12-07T09:10:00Z");
+    assert_eq!(
+        FixedDecimal::try_from(brk.bid_price.unwrap())
+            .unwrap()
+            .to_string(),
+        "510.2"
+    );
+    assert_eq!(
+        FixedDecimal::try_from(brk.last_price.unwrap())
+            .unwrap()
+            .to_string(),
+        "510.3"
+    );
+
+    // 3. JSON response returns canonical symbols keyed under `quotes`.
+    let json_resp = http
+        .get(format!("{base}/v1/quotes/latest?symbols=BRK-B,NVDA"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_resp.status(), 200);
+    let payload: Value = json_resp.json().await.unwrap();
+    assert_eq!(payload["quotes"]["BRK-B"]["timestamp_utc"], "2026-12-07T09:10:00Z");
+    assert_eq!(payload["quotes"]["NVDA"]["timestamp_utc"], "2026-12-07T09:10:05Z");
+}

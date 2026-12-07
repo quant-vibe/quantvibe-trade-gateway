@@ -1,0 +1,20 @@
+[package]
+name = "cloudflare-worker-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WASM-compiled Cloudflare Worker & Queue handler speaking binary Protobuf (application/x-protobuf) for QuantVibe Trade Gateway edge plugins"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+gateway-core = { path = "../../crates/gateway-core", default-features = false }
+gateway-plugin-sdk = { path = "../../crates/gateway-plugin-sdk", default-features = false }
+plugin-alpaca = { path = "../../crates/plugin-alpaca", default-features = false }
+plugin-robinhood = { path = "../../crates/plugin-robinhood", default-features = false }
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true

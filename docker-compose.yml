@@ -1,0 +1,53 @@
+# Primary Deployment: User's Own Host (Self-Custody & Full Transparency)
+#
+# Strict Container Secret Boundary:
+#   1. quantvibe-trade-gateway (this service): holds ONLY broker API keys & alert secrets.
+#      NEVER mount LLM keys (OPENAI_API_KEY) or QuantVibe platform keys here.
+#   2. quant-agent (separate container): holds ONLY QUANTVIBE_API_KEY + TRADE_GATEWAY_AUTH_TOKEN
+#      (plus optional BYOK OPENAI_API_KEY in 2-container mode). NEVER holds raw broker API keys;
+#      submits ALL trades over authenticated Binary Protobuf.
+#   3. Optional isolated AI sidecar (`agent-acp` / `agent-codex` sandbox): holds ONLY AI/LLM API keys.
+
+services:
+  trade-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: quantvibe-trade-gateway
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      # Loopback-only exposure on user's host by default (8788 avoids colliding with quant-agent Control UI on 8787).
+      - "127.0.0.1:8788:8788"
+    environment:
+      QUANT_GATEWAY_BIND: "0.0.0.0:8788"
+      QUANT_GATEWAY_ENVIRONMENT: "${QUANT_GATEWAY_ENVIRONMENT:-paper}"
+      QUANT_GATEWAY_DEFAULT_PLUGIN: "${QUANT_GATEWAY_DEFAULT_PLUGIN:-alpaca}"
+      QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY: "${QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY:-true}"
+      QUANT_GATEWAY_ALLOW_OPTIONS: "${QUANT_GATEWAY_ALLOW_OPTIONS:-true}"
+      # Fail-closed: set a strong random >=16-char token in `.env` (never use a default secret!).
+      TRADE_GATEWAY_AUTH_TOKEN: "${TRADE_GATEWAY_AUTH_TOKEN:?Set TRADE_GATEWAY_AUTH_TOKEN (>=16 random chars) in .env}"
+      # Optional in paper mode (auto-generates 0600 CSPRNG key in volume); REQUIRED in live mode.
+      QUANT_GATEWAY_VAULT_KEY: "${QUANT_GATEWAY_VAULT_KEY:-}"
+      QUANT_GATEWAY_VAULT_DIR: "/var/lib/quantvibe-gateway/vault"
+      QUANT_ALLOW_LIVE_EXECUTION: "${QUANT_ALLOW_LIVE_EXECUTION:-0}"
+      QUANT_CONFIRM_LIVE_EXECUTION: "${QUANT_CONFIRM_LIVE_EXECUTION:-false}"
+      # Optional personal push alerts (alternatively register webhooks via write-only UI at http://127.0.0.1:8788/):
+      QUANT_BARK_URL: "${QUANT_BARK_URL:-}"
+      QUANT_BARK_ALLOWED_INTERNAL_HOSTS: "${QUANT_BARK_ALLOWED_INTERNAL_HOSTS:-}"
+      QUANT_NOTIFY_HUB_BASE_URL: "${QUANT_NOTIFY_HUB_BASE_URL:-}"
+      QUANT_NOTIFY_HUB_API_KEY: "${QUANT_NOTIFY_HUB_API_KEY:-}"
+      # Optional env-injected broker keys (alternatively save via write-only local UI at http://127.0.0.1:8788/):
+      ALPACA_PAPER_API_KEY: "${ALPACA_PAPER_API_KEY:-}"
+      ALPACA_PAPER_SECRET_KEY: "${ALPACA_PAPER_SECRET_KEY:-}"
+    command: ["serve", "--allow-non-loopback"]
+    volumes:
+      - gateway_vault:/var/lib/quantvibe-gateway/vault
+    mem_limit: 128m
+
+volumes:
+  gateway_vault:

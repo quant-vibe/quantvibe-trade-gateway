@@ -1,0 +1,16 @@
+/target
+**/*.rs.bk
+*.swp
+*.swo
+.DS_Store
+
+# Secrets & local runtime state (NEVER commit!)
+.env
+.env.*
+!.env.example
+*.vault
+*.key
+.gateway_vault.key
+vault/
+data/
+config.local.toml

@@ -1,0 +1,30 @@
+name = "quantvibe-trade-gateway-edge"
+main = "src/worker.mjs"
+compatibility_date = "2026-01-01"
+
+[build]
+command = "cargo build --target wasm32-unknown-unknown --release -p cloudflare-worker-gateway"
+
+[vars]
+# Non-secret public configuration ONLY.
+# NEVER put broker API keys, secrets, or tokens in wrangler.toml!
+# Set secrets exclusively via:
+#   wrangler secret put GATEWAY_RPC_TOKEN
+#   wrangler secret put ALPACA_PAPER_API_KEY
+#   wrangler secret put ALPACA_PAPER_SECRET_KEY
+#   wrangler secret put ROBINHOOD_ACCESS_TOKEN
+QUANT_GATEWAY_ENVIRONMENT = "paper"
+QUANT_ALLOW_LIVE_EXECUTION = "0"
+QUANT_CONFIRM_LIVE_EXECUTION = "false"
+EDGE_BROKER_PLUGIN = "alpaca"
+
+# Optional Cloudflare Queues bindings for asynchronous Protobuf FillAuditEvent streaming
+# (uncomment after running: `wrangler queues create quantvibe-trade-audit`):
+# [[queues.producers]]
+# binding = "TRADE_AUDIT_QUEUE"
+# queue = "quantvibe-trade-audit"
+#
+# [[queues.consumers]]
+# queue = "quantvibe-trade-audit"
+# max_batch_size = 25
+# max_batch_timeout = 5

@@ -1,0 +1,46 @@
+{
+  "id": "robinhood-external",
+  "name": "Robinhood External Protobuf Broker Plugin Example",
+  "version": "0.1.0",
+  "protocol_version": "1.0",
+  "transport": "stdio_protobuf",
+  "environment": "live",
+  "description": "Example declarative plugin.json manifest for running a custom Robinhood (or third-party) broker adapter out-of-process using binary length-delimited Protobuf frames.",
+  "command": "/usr/local/bin/robinhood-broker-plugin",
+  "args": ["--protocol-version", "1.0"],
+  "timeout_ms": 15000,
+  "capabilities": {
+    "supports_paper": false,
+    "supports_live": true,
+    "supports_equities": true,
+    "supports_options": true,
+    "supports_fractional": true,
+    "supports_extended_hours": true,
+    "supports_bracket_orders": false,
+    "supports_oco_orders": false,
+    "supports_order_replace": true
+  },
+  "credential_fields": [
+    {
+      "name": "access_token",
+      "label": "Robinhood OAuth Bearer Token",
+      "required": false,
+      "secret": true,
+      "placeholder": "Write-only OAuth token"
+    },
+    {
+      "name": "api_key",
+      "label": "Robinhood API Key (rh-api-...)",
+      "required": false,
+      "secret": true,
+      "placeholder": "rh-api-..."
+    },
+    {
+      "name": "private_key_b64",
+      "label": "Robinhood Base64 Private Signing Key",
+      "required": false,
+      "secret": true,
+      "placeholder": "Base64 private key"
+    }
+  ]
+}

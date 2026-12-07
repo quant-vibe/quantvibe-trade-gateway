@@ -1,0 +1,1952 @@
+//! Pure-Rust Axum HTTP Protobuf (`application/x-protobuf`) & JSON trade API gateway router
+//! with non-bypassable two-layer validation enforcement, User Trading Preferences, Stage B
+//! Approval Queue, secret-redacted Trade Alerts, k3s `/healthz` + `/readyz` probes, CSRF write
+//! fence, and active DLP error scrubbing.
+
+use crate::state::GatewayState;
+use crate::ui::{APP_CSS, APP_JS, INDEX_HTML};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use gateway_core::proto::{
+    decode_proto, encode_proto, PluginRpcRequest, PluginRpcRequestPayload, PluginRpcResponse,
+    PluginRpcResponsePayload, ProtoAccount, ProtoAsset, ProtoCancelOrderResponse, ProtoFill,
+    ProtoGatewayRpcError, ProtoKillSwitchRequest, ProtoKillSwitchState, ProtoListApprovalsResponse,
+    ProtoListCredentialsStatusResponse, ProtoListFillsResponse, ProtoListOrdersResponse,
+    ProtoListPluginsResponse, ProtoListPositionsResponse, ProtoListTradeAlertsResponse,
+    ProtoMarketClock, ProtoOrder, ProtoPendingApprovalOrder, ProtoPluginMetadata, ProtoQuote,
+    ProtoQuotesResponse, ProtoReplaceOrderRequest, ProtoSubmitOrderRequest, ProtoTradeAlert,
+    ProtoUserTradingPreferences, CONTENT_TYPE_PROTOBUF,
+};
+use gateway_core::{
+    build_effective_replaced_order_request, evaluate_pre_trade_policy, is_occ_option_symbol,
+    ApprovalStatus, Asset, AssetClass, FillFilter, GatewayError, MarketClock, Order, OrderFilter,
+    OrderRequest, OrderStatus, PendingApprovalOrder, PolicyContext, PolicyDecision,
+    ReplaceOrderRequest, SaveAlertDestinationRequest, SaveCredentialsRequest, TradeAlertKind,
+    UserTradingPreferences,
+};
+use gateway_plugin_sdk::{
+    dispatch_proto_request, enforce_no_policy_weakening, execute_approved_order_pipeline,
+    execute_two_layer_order_pipeline, gateway_error_to_proto, BrokerPlugin, PipelineOutcome,
+    PLUGIN_PROTOCOL_VERSION,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use subtle::ConstantTimeEq;
+
+const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
+const FORBIDDEN_INGRESS_HEADERS: &[&str] = &[
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
+];
+const STRICT_UI_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+fn apply_security_headers(resp: &mut Response, is_html: bool) {
+    let h = resp.headers_mut();
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert("cache-control", HeaderValue::from_static("no-store"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    if is_html {
+        h.insert(
+            "content-security-policy",
+            HeaderValue::from_static(STRICT_UI_CSP),
+        );
+    }
+}
+
+fn wants_protobuf(headers: &HeaderMap) -> bool {
+    let accept_proto = headers
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains(CONTENT_TYPE_PROTOBUF));
+    let ct_proto = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains(CONTENT_TYPE_PROTOBUF));
+    accept_proto || ct_proto
+}
+
+fn is_protobuf_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains(CONTENT_TYPE_PROTOBUF))
+}
+
+fn proto_bytes_response(status: StatusCode, bytes: Vec<u8>) -> Response {
+    let mut resp = (
+        status,
+        [(axum::http::header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)],
+        bytes,
+    )
+        .into_response();
+    apply_security_headers(&mut resp, false);
+    resp
+}
+
+fn negotiated_ok<P: prost::Message, J: Serialize>(
+    headers: &HeaderMap,
+    status: StatusCode,
+    proto_msg: &P,
+    json_val: &J,
+) -> Response {
+    if wants_protobuf(headers) {
+        proto_bytes_response(status, encode_proto(proto_msg))
+    } else {
+        let mut resp = (status, Json(json_val)).into_response();
+        apply_security_headers(&mut resp, false);
+        resp
+    }
+}
+
+fn error_response(state: &GatewayState, headers: &HeaderMap, err: GatewayError) -> Response {
+    let status = StatusCode::from_u16(err.http_status_code())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let safe_detail = state.scrub_error_text(&err.to_string());
+    if wants_protobuf(headers) {
+        let proto_err = ProtoGatewayRpcError {
+            error_code: err.error_code().to_string(),
+            http_status: status.as_u16() as u32,
+            message: safe_detail,
+        };
+        return proto_bytes_response(status, encode_proto(&proto_err));
+    }
+    let mut resp = (
+        status,
+        Json(json!({
+            "error_code": err.error_code(),
+            "detail": safe_detail,
+        })),
+    )
+        .into_response();
+    apply_security_headers(&mut resp, false);
+    resp
+}
+
+fn simple_error_response(status: StatusCode, code: &str, detail: &str) -> Response {
+    let mut resp = (
+        status,
+        Json(json!({
+            "error_code": code,
+            "detail": detail,
+        })),
+    )
+        .into_response();
+    apply_security_headers(&mut resp, false);
+    resp
+}
+
+fn check_same_origin_write_fence(headers: &HeaderMap) -> Result<(), Response> {
+    if let Some(sfs) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if !sfs.eq_ignore_ascii_case("same-origin") && !sfs.eq_ignore_ascii_case("none") {
+            return Err(simple_error_response(
+                StatusCode::FORBIDDEN,
+                "csrf_blocked",
+                "cross-site write request rejected (Sec-Fetch-Site)",
+            ));
+        }
+    }
+    if let Some(origin) = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        let host = headers
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+        let allowed_http = format!("http://{host}");
+        let allowed_https = format!("https://{host}");
+        if host.is_empty() || (origin != allowed_http && origin != allowed_https) {
+            return Err(simple_error_response(
+                StatusCode::FORBIDDEN,
+                "csrf_blocked",
+                "cross-origin write request rejected",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_auth_token(state: &GatewayState, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(ref expected_secret) = state.config.auth_token else {
+        return Ok(());
+    };
+    let expected = expected_secret.expose_secret().trim();
+    if expected.is_empty() {
+        return Ok(());
+    }
+
+    let mut candidate: Option<&str> = None;
+    if let Some(v) = headers
+        .get("x-quant-gateway-token")
+        .and_then(|h| h.to_str().ok())
+    {
+        candidate = Some(v.trim());
+    } else if let Some(auth) = headers.get("authorization").and_then(|h| h.to_str().ok()) {
+        let trimmed = auth.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            candidate = Some(rest.trim());
+        }
+    }
+
+    let Some(cand) = candidate else {
+        return Err(simple_error_response(
+            StatusCode::UNAUTHORIZED,
+            "auth_error",
+            "missing gateway auth token",
+        ));
+    };
+
+    let cb = cand.as_bytes();
+    let eb = expected.as_bytes();
+    if cb.len() != eb.len() || !bool::from(cb.ct_eq(eb)) {
+        return Err(simple_error_response(
+            StatusCode::UNAUTHORIZED,
+            "auth_error",
+            "invalid gateway auth token",
+        ));
+    }
+    Ok(())
+}
+
+fn check_loopback_host_header(headers: &HeaderMap) -> Result<(), Response> {
+    let Some(raw_host) = headers.get("host").and_then(|v| v.to_str().ok()).map(str::trim) else {
+        return Ok(());
+    };
+    if raw_host.is_empty() {
+        return Ok(());
+    }
+    let host_only = if let Some(rest) = raw_host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        raw_host.split(':').next().unwrap_or("")
+    };
+    if host_only.eq_ignore_ascii_case("localhost")
+        || host_only == "127.0.0.1"
+        || host_only == "::1"
+    {
+        return Ok(());
+    }
+    Err(simple_error_response(
+        StatusCode::FORBIDDEN,
+        "host_forbidden",
+        "non-loopback Host header rejected (DNS rebinding protection)",
+    ))
+}
+
+async fn security_middleware(
+    State(state): State<Arc<GatewayState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let headers = req.headers();
+
+    if state.config.reject_forwarded_headers {
+        for &hdr in FORBIDDEN_INGRESS_HEADERS {
+            if headers.contains_key(hdr) {
+                return simple_error_response(
+                    StatusCode::FORBIDDEN,
+                    "proxy_ingress_forbidden",
+                    "proxied external requests are forbidden on local trade gateway",
+                );
+            }
+        }
+        if state.config.auth_token.is_none() {
+            if let Err(resp) = check_loopback_host_header(headers) {
+                return resp;
+            }
+        }
+    }
+
+    if path.starts_with("/v1/") || path == "/rpc" {
+        if let Err(resp) = check_auth_token(&state, headers) {
+            return resp;
+        }
+    }
+
+    if matches!(
+        method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        if let Err(resp) = check_same_origin_write_fence(headers) {
+            return resp;
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    apply_security_headers(&mut resp, path == "/");
+    resp
+}
+
+/// Shared non-bypassable two-layer order submission engine used by `POST /v1/orders`,
+/// binary Protobuf `POST /rpc` (`SubmitOrder`), and `POST /v1/approvals/{id}/approve`.
+enum CheckedOrderSubmission {
+    IdempotentReplay(Order),
+    PendingApproval(Box<PendingApprovalOrder>),
+    Submitted(Order),
+    PolicyRejected(PolicyDecision),
+}
+
+/// Fail-closed resolution of the active US market clock and broker asset metadata for Layer 1 policy.
+///
+/// - When `enforce_market_hours` is enabled or the plugin has an explicit test clock override,
+///   a failed `plugin.get_clock()` call fails closed instead of silently falling back to wall time.
+/// - During `overnight` sessions, a failed `plugin.get_asset()` call on a US equity fails closed
+///   instead of allowing an unverified symbol to bypass `overnight_not_tradable`.
+async fn resolve_policy_clock_and_asset(
+    state: &GatewayState,
+    plugin: &dyn BrokerPlugin,
+    plugin_id: &str,
+    symbol: &str,
+    asset_class: Option<&AssetClass>,
+    client_order_id: &str,
+    broker_order_id: Option<String>,
+) -> Result<(Option<MarketClock>, Option<Asset>), GatewayError> {
+    let market_clock = if state.config.enforce_market_hours || plugin.has_explicit_clock_override()
+    {
+        match plugin.get_clock().await {
+            Ok(clock) => Some(clock),
+            Err(e) => {
+                if matches!(e, GatewayError::Unavailable(_)) {
+                    state.emit_alert(
+                        TradeAlertKind::BrokerUnavailable,
+                        plugin_id,
+                        Some(symbol.to_string()),
+                        Some(client_order_id.to_string()),
+                        broker_order_id,
+                        None,
+                        e.to_string(),
+                    );
+                }
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+
+    let is_overnight = market_clock
+        .as_ref()
+        .is_some_and(|c| c.session_phase.trim().eq_ignore_ascii_case("overnight"));
+    let is_option =
+        matches!(asset_class, Some(AssetClass::UsOption)) || is_occ_option_symbol(symbol);
+
+    let asset = match plugin.get_asset(symbol).await {
+        Ok(a) => Some(a),
+        Err(e) if is_overnight && !is_option => {
+            if matches!(e, GatewayError::Unavailable(_)) {
+                state.emit_alert(
+                    TradeAlertKind::BrokerUnavailable,
+                    plugin_id,
+                    Some(symbol.to_string()),
+                    Some(client_order_id.to_string()),
+                    broker_order_id,
+                    None,
+                    e.to_string(),
+                );
+                return Err(e);
+            }
+            if matches!(e, GatewayError::Auth(_) | GatewayError::LiveExecutionLocked(_)) {
+                return Err(e);
+            }
+            let detail = format!(
+                "[overnight_not_tradable] unable to verify overnight_tradable status for {symbol}: {e}"
+            );
+            state.emit_alert(
+                TradeAlertKind::OrderRejectedByPolicy,
+                plugin_id,
+                Some(symbol.to_string()),
+                Some(client_order_id.to_string()),
+                broker_order_id,
+                None,
+                detail.clone(),
+            );
+            return Err(GatewayError::PolicyRejected(detail));
+        }
+        Err(_) => None,
+    };
+
+    Ok((market_clock, asset))
+}
+
+async fn submit_order_checked(
+    state: &GatewayState,
+    requested_plugin: Option<&str>,
+    req: &OrderRequest,
+    operator_approved: bool,
+) -> Result<CheckedOrderSubmission, GatewayError> {
+    let _gate = state.order_gate_lock.lock().await;
+    submit_order_checked_locked(state, requested_plugin, req, operator_approved).await
+}
+
+/// Caller MUST hold `state.order_gate_lock`.
+async fn submit_order_checked_locked(
+    state: &GatewayState,
+    requested_plugin: Option<&str>,
+    req: &OrderRequest,
+    operator_approved: bool,
+) -> Result<CheckedOrderSubmission, GatewayError> {
+    let target_plugin = req.plugin_id.as_deref().or(requested_plugin);
+    let plugin = state.registry.resolve(target_plugin)?;
+    let plugin_meta = plugin.metadata();
+
+    // 1. Idempotent client_order_id replay check (local ledger, Stage B queue, and broker lookup).
+    if let Some(existing) = state
+        .idempotency
+        .lock()
+        .await
+        .get(&plugin_meta.id, &req.client_order_id)
+        .cloned()
+    {
+        return Ok(CheckedOrderSubmission::IdempotentReplay(existing));
+    }
+    if !operator_approved {
+        if let Some(existing_pending) =
+            state.find_pending_approval_by_client_id(&plugin_meta.id, &req.client_order_id)
+        {
+            return Ok(CheckedOrderSubmission::PendingApproval(Box::new(
+                existing_pending,
+            )));
+        }
+    }
+    if let Ok(Some(existing)) = plugin.get_order_by_client_id(&req.client_order_id).await {
+        state.idempotency.lock().await.record(
+            &plugin_meta.id,
+            &req.client_order_id,
+            existing.clone(),
+        );
+        return Ok(CheckedOrderSubmission::IdempotentReplay(existing));
+    }
+
+    // 2. Gather live broker context for Layer 1 Common Policy + Layer 2 Broker Validation.
+    let account = match plugin.get_account().await {
+        Ok(a) => a,
+        Err(e) => {
+            if matches!(e, GatewayError::Unavailable(_)) {
+                state.emit_alert(
+                    TradeAlertKind::BrokerUnavailable,
+                    &plugin_meta.id,
+                    Some(req.symbol.clone()),
+                    Some(req.client_order_id.clone()),
+                    None,
+                    None,
+                    e.to_string(),
+                );
+            }
+            return Err(e);
+        }
+    };
+    let positions = plugin.list_positions().await?;
+    let (market_clock, asset) = resolve_policy_clock_and_asset(
+        state,
+        plugin.as_ref(),
+        &plugin_meta.id,
+        &req.symbol,
+        req.asset_class.as_ref(),
+        &req.client_order_id,
+        None,
+    )
+    .await?;
+    let orders_today = state.current_orders_today().await;
+    let daily_pnl = state.effective_daily_pnl(&account);
+
+    let policy_ctx = PolicyContext {
+        config: state.current_risk_policy(),
+        live_locks: state.config.live_locks,
+        plugin_environment: plugin_meta.environment,
+        kill_switch: state.current_kill_switch(),
+        account,
+        positions,
+        asset,
+        daily_pnl,
+        orders_submitted_today: orders_today,
+        reference_price: req.reference_price,
+        market_clock,
+    };
+
+    let outcome = if operator_approved {
+        execute_approved_order_pipeline(plugin.as_ref(), req, &policy_ctx).await
+    } else {
+        execute_two_layer_order_pipeline(plugin.as_ref(), req, &policy_ctx).await
+    };
+
+    match outcome {
+        Ok(PipelineOutcome::RejectedByCommonPolicy(decision)) => {
+            let daily_loss_hit = decision
+                .verdicts
+                .iter()
+                .any(|v| v.rule_id == "daily_loss_limit" && !v.passed);
+            if daily_loss_hit {
+                state.emit_alert(
+                    TradeAlertKind::DailyLossLimitHit,
+                    &plugin_meta.id,
+                    Some(decision.canonical_symbol.clone()),
+                    Some(req.client_order_id.clone()),
+                    None,
+                    decision.estimated_notional,
+                    decision.rejection_reasons.join("; "),
+                );
+            }
+            state.emit_alert(
+                TradeAlertKind::OrderRejectedByPolicy,
+                &plugin_meta.id,
+                Some(decision.canonical_symbol.clone()),
+                Some(req.client_order_id.clone()),
+                None,
+                decision.estimated_notional,
+                decision.rejection_reasons.join("; "),
+            );
+            Ok(CheckedOrderSubmission::PolicyRejected(decision))
+        }
+        Ok(PipelineOutcome::PendingApproval(decision)) => {
+            let reason = decision
+                .approval_reason
+                .unwrap_or_else(|| "Stage B operator approval required".to_string());
+            let pending = state.enqueue_pending_approval(
+                &plugin_meta.id,
+                decision.canonical_symbol,
+                decision.estimated_notional,
+                reason,
+                req.clone(),
+            )?;
+            Ok(CheckedOrderSubmission::PendingApproval(Box::new(pending)))
+        }
+        Ok(PipelineOutcome::Submitted {
+            decision, order, ..
+        }) => {
+            let order = *order;
+            state.increment_orders_today().await;
+            state.idempotency.lock().await.record(
+                &plugin_meta.id,
+                &req.client_order_id,
+                order.clone(),
+            );
+            let kind = if order.status == OrderStatus::Filled {
+                TradeAlertKind::OrderFilled
+            } else {
+                TradeAlertKind::OrderSubmitted
+            };
+            state.emit_alert(
+                kind,
+                &plugin_meta.id,
+                Some(order.symbol.clone()),
+                Some(order.client_order_id.clone()),
+                Some(order.id.clone()),
+                decision.estimated_notional,
+                format!(
+                    "{} {} {} status={}",
+                    order.side.as_str(),
+                    order.symbol,
+                    order.qty.map(|q| q.to_string()).unwrap_or_default(),
+                    order.raw_status
+                ),
+            );
+            Ok(CheckedOrderSubmission::Submitted(order))
+        }
+        Err(e) => {
+            if matches!(e, GatewayError::Unavailable(_)) {
+                state.emit_alert(
+                    TradeAlertKind::BrokerUnavailable,
+                    &plugin_meta.id,
+                    Some(req.symbol.clone()),
+                    Some(req.client_order_id.clone()),
+                    None,
+                    None,
+                    e.to_string(),
+                );
+            } else if matches!(e, GatewayError::PolicyRejected(_) | GatewayError::Validation(_)) {
+                state.emit_alert(
+                    TradeAlertKind::OrderRejectedByPolicy,
+                    &plugin_meta.id,
+                    Some(req.symbol.clone()),
+                    Some(req.client_order_id.clone()),
+                    None,
+                    None,
+                    e.to_string(),
+                );
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Non-bypassable two-layer validation & enforcement for order replacement (`PATCH /v1/orders/{id}`
+/// AND binary Protobuf `POST /rpc` `ReplaceOrder`).
+///
+/// Guarantees a caller can NEVER escalate an existing order past notional caps, position concentration,
+/// daily loss limits, closing over-sell, extended-hours rules, Stage B approval thresholds, or
+/// Layer 2 broker constraints via order replacement!
+enum CheckedOrderReplace {
+    Replaced(Box<Order>),
+    PolicyRejected(PolicyDecision),
+}
+
+async fn replace_order_checked(
+    state: &GatewayState,
+    requested_plugin: Option<&str>,
+    order_id: &str,
+    req: &ReplaceOrderRequest,
+) -> Result<CheckedOrderReplace, GatewayError> {
+    let _gate = state.order_gate_lock.lock().await;
+    let clean_id = order_id.trim();
+    if clean_id.is_empty() {
+        return Err(GatewayError::Validation(
+            "order_id must not be empty".to_string(),
+        ));
+    }
+
+    let target_plugin = req.plugin_id.as_deref().or(requested_plugin);
+    let plugin = state.registry.resolve(target_plugin)?;
+    let plugin_meta = plugin.metadata();
+
+    state
+        .config
+        .live_locks
+        .validate(state.config.environment, plugin_meta.environment)?;
+
+    // Fetch existing order fail-closed so we know exact symbol, side, order_type, and prior qty/prices.
+    let existing = {
+        let open_orders = plugin
+            .list_orders(&OrderFilter {
+                status: Some("all".to_string()),
+                limit: Some(500),
+                symbols: Vec::new(),
+            })
+            .await?;
+        open_orders
+            .into_iter()
+            .find(|o| o.id == clean_id)
+            .ok_or_else(|| {
+                GatewayError::NotFound(format!(
+                    "order {clean_id:?} not found on plugin {:?}",
+                    plugin_meta.id
+                ))
+            })?
+    };
+
+    let effective_req = build_effective_replaced_order_request(&existing, req)?;
+
+    // Gather live broker context for Layer 1 Common Policy + Layer 2 Broker Validation.
+    let account = match plugin.get_account().await {
+        Ok(a) => a,
+        Err(e) => {
+            if matches!(e, GatewayError::Unavailable(_)) {
+                state.emit_alert(
+                    TradeAlertKind::BrokerUnavailable,
+                    &plugin_meta.id,
+                    Some(effective_req.symbol.clone()),
+                    Some(effective_req.client_order_id.clone()),
+                    Some(clean_id.to_string()),
+                    None,
+                    e.to_string(),
+                );
+            }
+            return Err(e);
+        }
+    };
+    let positions = plugin.list_positions().await?;
+    let (market_clock, asset) = resolve_policy_clock_and_asset(
+        state,
+        plugin.as_ref(),
+        &plugin_meta.id,
+        &effective_req.symbol,
+        effective_req.asset_class.as_ref(),
+        &effective_req.client_order_id,
+        Some(clean_id.to_string()),
+    )
+    .await?;
+    let orders_today = state.current_orders_today().await;
+    let daily_pnl = state.effective_daily_pnl(&account);
+
+    let active_policy = state.current_risk_policy();
+    let mut replace_policy = active_policy.clone();
+    if existing.order_class == gateway_core::OrderClass::Bracket {
+        // Parent broker orders do not carry child TP/SL legs in the replace payload; keep
+        // non-bracket replace checks active while enforcing GTC persistence if mandatory brackets are on.
+        if active_policy.require_bracket_on_entry
+            && effective_req.time_in_force != gateway_core::TimeInForce::Gtc
+        {
+            return Err(GatewayError::PolicyRejected(format!(
+                "[bracket_tif_gtc] cannot replace mandatory bracket order to time_in_force={}",
+                effective_req.time_in_force.as_str()
+            )));
+        }
+        replace_policy.require_bracket_on_entry = false;
+    }
+
+    let policy_ctx = PolicyContext {
+        config: replace_policy,
+        live_locks: state.config.live_locks,
+        plugin_environment: plugin_meta.environment,
+        kill_switch: state.current_kill_switch(),
+        account,
+        positions,
+        asset,
+        daily_pnl,
+        orders_submitted_today: orders_today,
+        reference_price: effective_req.reference_price,
+        market_clock,
+    };
+
+    // LAYER 1: Non-bypassable Common Policy Enforcement on the effective post-replace order!
+    let mut decision = evaluate_pre_trade_policy(&effective_req, &policy_ctx);
+    if !decision.allowed {
+        let daily_loss_hit = decision
+            .verdicts
+            .iter()
+            .any(|v| v.rule_id == "daily_loss_limit" && !v.passed);
+        if daily_loss_hit {
+            state.emit_alert(
+                TradeAlertKind::DailyLossLimitHit,
+                &plugin_meta.id,
+                Some(decision.canonical_symbol.clone()),
+                Some(effective_req.client_order_id.clone()),
+                Some(clean_id.to_string()),
+                decision.estimated_notional,
+                decision.rejection_reasons.join("; "),
+            );
+        }
+        state.emit_alert(
+            TradeAlertKind::OrderRejectedByPolicy,
+            &plugin_meta.id,
+            Some(decision.canonical_symbol.clone()),
+            Some(effective_req.client_order_id.clone()),
+            Some(clean_id.to_string()),
+            decision.estimated_notional,
+            decision.rejection_reasons.join("; "),
+        );
+        return Ok(CheckedOrderReplace::PolicyRejected(decision));
+    }
+
+    // Never permit replace to escalate an opening order past Stage B approval threshold!
+    if decision.requires_approval {
+        let reason = format!(
+            "[replace_requires_approval] order replacement requires Stage B approval ({}); cancel and submit a new order instead",
+            decision
+                .approval_reason
+                .as_deref()
+                .unwrap_or("approval threshold exceeded")
+        );
+        decision.allowed = false;
+        decision.rejection_reasons.push(reason.clone());
+        state.emit_alert(
+            TradeAlertKind::OrderRejectedByPolicy,
+            &plugin_meta.id,
+            Some(decision.canonical_symbol.clone()),
+            Some(effective_req.client_order_id.clone()),
+            Some(clean_id.to_string()),
+            decision.estimated_notional,
+            reason,
+        );
+        return Ok(CheckedOrderReplace::PolicyRejected(decision));
+    }
+
+    // LAYER 2: Additive Broker Validation + Anti-Weakening Guard!
+    let broker_validated = match plugin.validate_broker_order(
+        &effective_req,
+        &policy_ctx.account,
+        policy_ctx.asset.as_ref(),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            state.emit_alert(
+                TradeAlertKind::OrderRejectedByPolicy,
+                &plugin_meta.id,
+                Some(decision.canonical_symbol.clone()),
+                Some(effective_req.client_order_id.clone()),
+                Some(clean_id.to_string()),
+                decision.estimated_notional,
+                e.to_string(),
+            );
+            return Err(e);
+        }
+    };
+    enforce_no_policy_weakening(&effective_req, &broker_validated)?;
+
+    // LAYER 3: Broker replacement execution
+    match plugin.replace_order(clean_id, req).await {
+        Ok(order) => {
+            state.emit_alert(
+                TradeAlertKind::OrderSubmitted,
+                &plugin_meta.id,
+                Some(order.symbol.clone()),
+                Some(order.client_order_id.clone()),
+                Some(order.id.clone()),
+                decision.estimated_notional,
+                format!(
+                    "replaced order {clean_id} -> {} {} {} status={}",
+                    order.side.as_str(),
+                    order.symbol,
+                    order.qty.map(|q| q.to_string()).unwrap_or_default(),
+                    order.raw_status
+                ),
+            );
+            Ok(CheckedOrderReplace::Replaced(Box::new(order)))
+        }
+        Err(e) => {
+            if matches!(e, GatewayError::Unavailable(_)) {
+                state.emit_alert(
+                    TradeAlertKind::BrokerUnavailable,
+                    &plugin_meta.id,
+                    Some(effective_req.symbol.clone()),
+                    Some(effective_req.client_order_id.clone()),
+                    Some(clean_id.to_string()),
+                    None,
+                    e.to_string(),
+                );
+            }
+            Err(e)
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PluginQuery {
+    plugin: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OrdersQuery {
+    plugin: Option<String>,
+    status: Option<String>,
+    limit: Option<usize>,
+    symbols: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FillsQuery {
+    plugin: Option<String>,
+    symbol: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AlertsQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CredentialStatusQuery {
+    profile_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KillSwitchRequest {
+    enabled: bool,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    allow_risk_reducing_closes: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ApprovalResolutionRequest {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn ui_index() -> impl IntoResponse {
+    Html(INDEX_HTML)
+}
+
+async fn ui_css() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        APP_CSS,
+    )
+}
+
+async fn ui_js() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        APP_JS,
+    )
+}
+
+/// Primary binary **Protobuf RPC** endpoint (`POST /rpc`, `Content-Type: application/x-protobuf`)
+/// for `quant-agent` <-> gateway, plugin <-> gateway, and edge invocations.
+async fn protobuf_rpc_endpoint(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !is_protobuf_request(&headers) {
+        return simple_error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "POST /rpc requires Content-Type: application/x-protobuf",
+        );
+    }
+    let rpc_req: PluginRpcRequest = match decode_proto(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            let mut proto_err = gateway_error_to_proto(&e);
+            proto_err.message = state.scrub_error_text(&proto_err.message);
+            let resp = PluginRpcResponse {
+                protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
+                request_id: 0,
+                payload: Some(PluginRpcResponsePayload::Error(proto_err)),
+            };
+            return proto_bytes_response(StatusCode::BAD_REQUEST, encode_proto(&resp));
+        }
+    };
+
+    let req_id = rpc_req.request_id;
+    let requested_plugin =
+        (!rpc_req.plugin_id.trim().is_empty()).then_some(rpc_req.plugin_id.as_str());
+
+    match rpc_req.payload {
+        Some(PluginRpcRequestPayload::SubmitOrder(proto_ord)) => {
+            let order_req = match OrderRequest::try_from(proto_ord) {
+                Ok(r) => r,
+                Err(e) => return proto_rpc_error_response(&state, req_id, e),
+            };
+            match submit_order_checked(&state, requested_plugin, &order_req, false).await {
+                Ok(CheckedOrderSubmission::IdempotentReplay(ord))
+                | Ok(CheckedOrderSubmission::Submitted(ord)) => {
+                    let resp = PluginRpcResponse {
+                        protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
+                        request_id: req_id,
+                        payload: Some(PluginRpcResponsePayload::Order(ProtoOrder::from(ord))),
+                    };
+                    proto_bytes_response(StatusCode::OK, encode_proto(&resp))
+                }
+                Ok(CheckedOrderSubmission::PendingApproval(pending)) => {
+                    let resp = PluginRpcResponse {
+                        protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
+                        request_id: req_id,
+                        payload: Some(PluginRpcResponsePayload::Error(ProtoGatewayRpcError {
+                            error_code: "pending_approval".to_string(),
+                            http_status: 202,
+                            message: format!(
+                                "order queued for Stage B operator approval (approval_id={}): {}",
+                                pending.approval_id, pending.reason
+                            ),
+                        })),
+                    };
+                    proto_bytes_response(StatusCode::ACCEPTED, encode_proto(&resp))
+                }
+                Ok(CheckedOrderSubmission::PolicyRejected(decision)) => proto_rpc_error_response(
+                    &state,
+                    req_id,
+                    GatewayError::PolicyRejected(decision.rejection_reasons.join("; ")),
+                ),
+                Err(e) => proto_rpc_error_response(&state, req_id, e),
+            }
+        }
+        Some(PluginRpcRequestPayload::ReplaceOrder(proto_rep)) => {
+            let (order_id, rep_req) = match proto_rep.into_domain() {
+                Ok(v) => v,
+                Err(e) => return proto_rpc_error_response(&state, req_id, e),
+            };
+            match replace_order_checked(&state, requested_plugin, &order_id, &rep_req).await {
+                Ok(CheckedOrderReplace::Replaced(ord)) => {
+                    let resp = PluginRpcResponse {
+                        protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
+                        request_id: req_id,
+                        payload: Some(PluginRpcResponsePayload::Order(ProtoOrder::from(*ord))),
+                    };
+                    proto_bytes_response(StatusCode::OK, encode_proto(&resp))
+                }
+                Ok(CheckedOrderReplace::PolicyRejected(decision)) => proto_rpc_error_response(
+                    &state,
+                    req_id,
+                    GatewayError::PolicyRejected(decision.rejection_reasons.join("; ")),
+                ),
+                Err(e) => proto_rpc_error_response(&state, req_id, e),
+            }
+        }
+        Some(PluginRpcRequestPayload::SetKillSwitch(ks_req)) => {
+            match state.set_kill_switch(
+                ks_req.enabled,
+                ks_req.reason,
+                ks_req.allow_risk_reducing_closes,
+            ) {
+                Ok(updated) => {
+                    let resp = PluginRpcResponse {
+                        protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
+                        request_id: req_id,
+                        payload: Some(PluginRpcResponsePayload::KillSwitch(
+                            ProtoKillSwitchState::from(updated),
+                        )),
+                    };
+                    proto_bytes_response(StatusCode::OK, encode_proto(&resp))
+                }
+                Err(e) => proto_rpc_error_response(&state, req_id, e),
+            }
+        }
+        Some(PluginRpcRequestPayload::GetCredentialsStatus(_)) => {
+            let profiles = state.list_broker_credential_statuses();
+            let resp = PluginRpcResponse {
+                protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
+                request_id: req_id,
+                payload: Some(PluginRpcResponsePayload::CredentialsStatus(
+                    ProtoListCredentialsStatusResponse {
+                        write_only: true,
+                        revealable: false,
+                        profiles: profiles.into_iter().map(Into::into).collect(),
+                    },
+                )),
+            };
+            proto_bytes_response(StatusCode::OK, encode_proto(&resp))
+        }
+        other_payload => {
+            let plugin = match state.registry.resolve(requested_plugin) {
+                Ok(p) => p,
+                Err(e) => return proto_rpc_error_response(&state, req_id, e),
+            };
+            let reconstructed = PluginRpcRequest {
+                protocol_version: rpc_req.protocol_version,
+                request_id: req_id,
+                plugin_id: rpc_req.plugin_id,
+                payload: other_payload,
+            };
+            let mut resp = dispatch_proto_request(plugin.as_ref(), reconstructed).await;
+            if let Some(PluginRpcResponsePayload::Error(ref mut err)) = resp.payload {
+                err.message = state.scrub_error_text(&err.message);
+            }
+            proto_bytes_response(StatusCode::OK, encode_proto(&resp))
+        }
+    }
+}
+
+fn proto_rpc_error_response(state: &GatewayState, req_id: u64, err: GatewayError) -> Response {
+    let mut rpc_err = gateway_error_to_proto(&err);
+    rpc_err.message = state.scrub_error_text(&rpc_err.message);
+    let resp = PluginRpcResponse {
+        protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
+        request_id: req_id,
+        payload: Some(PluginRpcResponsePayload::Error(rpc_err)),
+    };
+    proto_bytes_response(StatusCode::OK, encode_proto(&resp))
+}
+
+/// Fast k3s liveness probe (`GET /healthz`).
+async fn healthz(State(state): State<Arc<GatewayState>>) -> Response {
+    let default_id = state.registry.default_plugin_id();
+    let ks = state.current_kill_switch();
+    let plugin_health = match state.registry.resolve(None) {
+        Ok(plugin) => match plugin.health().await {
+            Ok(h) => json!(h),
+            Err(e) => json!({
+                "ok": false,
+                "plugin_id": default_id,
+                "environment": state.config.environment,
+                "message": state.scrub_error_text(&e.to_string()),
+            }),
+        },
+        Err(e) => json!({
+            "ok": false,
+            "plugin_id": default_id,
+            "environment": state.config.environment,
+            "message": state.scrub_error_text(&e.to_string()),
+        }),
+    };
+    let ok = plugin_health
+        .get("ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Json(json!({
+        "ok": ok,
+        "service": "quantvibe-trade-gateway",
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": "protobuf-v1",
+        "environment": state.config.environment,
+        "default_plugin": default_id,
+        "live_unlocked": state.config.live_locks.is_live_unlocked(),
+        "kill_switch_enabled": ks.enabled,
+        "plugin_health": plugin_health,
+    }))
+    .into_response()
+}
+
+/// Strict k3s readiness probe (`GET /readyz`) — returns `200 OK` iff the active broker plugin
+/// is registered and passes its live health check; otherwise `503 Service Unavailable`.
+async fn readyz(State(state): State<Arc<GatewayState>>) -> Response {
+    let default_id = state.registry.default_plugin_id();
+    match state.registry.resolve(None) {
+        Ok(plugin) => match plugin.health().await {
+            Ok(h) if h.ok => (
+                StatusCode::OK,
+                Json(json!({
+                    "ready": true,
+                    "plugin_id": default_id,
+                    "environment": state.config.environment,
+                    "health": h,
+                })),
+            )
+                .into_response(),
+            Ok(h) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ready": false,
+                    "plugin_id": default_id,
+                    "environment": state.config.environment,
+                    "health": h,
+                })),
+            )
+                .into_response(),
+            Err(e) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ready": false,
+                    "plugin_id": default_id,
+                    "environment": state.config.environment,
+                    "detail": state.scrub_error_text(&e.to_string()),
+                })),
+            )
+                .into_response(),
+        },
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ready": false,
+                "plugin_id": default_id,
+                "environment": state.config.environment,
+                "detail": state.scrub_error_text(&e.to_string()),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_plugins(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
+    let default_plugin = state.registry.default_plugin_id();
+    let plugins = state.registry.list_metadata();
+    let proto_msg = ProtoListPluginsResponse {
+        default_plugin: default_plugin.clone(),
+        plugins: plugins
+            .iter()
+            .cloned()
+            .map(ProtoPluginMetadata::from)
+            .collect(),
+    };
+    negotiated_ok(
+        &headers,
+        StatusCode::OK,
+        &proto_msg,
+        &json!({
+            "default_plugin": default_plugin,
+            "plugins": plugins,
+        }),
+    )
+}
+
+async fn get_account(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<PluginQuery>,
+) -> Response {
+    let plugin = match state.registry.resolve(q.plugin.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return error_response(&state, &headers, e),
+    };
+    match plugin.get_account().await {
+        Ok(acct) => {
+            let proto = ProtoAccount::from(acct.clone());
+            negotiated_ok(&headers, StatusCode::OK, &proto, &acct)
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+async fn list_positions(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<PluginQuery>,
+) -> Response {
+    let plugin = match state.registry.resolve(q.plugin.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return error_response(&state, &headers, e),
+    };
+    match plugin.list_positions().await {
+        Ok(positions) => {
+            let proto = ProtoListPositionsResponse {
+                positions: positions.iter().cloned().map(Into::into).collect(),
+            };
+            negotiated_ok(
+                &headers,
+                StatusCode::OK,
+                &proto,
+                &json!({ "positions": positions }),
+            )
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+async fn list_orders(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<OrdersQuery>,
+) -> Response {
+    let plugin = match state.registry.resolve(q.plugin.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return error_response(&state, &headers, e),
+    };
+    let symbols = q
+        .symbols
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let filter = OrderFilter {
+        status: q.status,
+        limit: q.limit,
+        symbols,
+    };
+    match plugin.list_orders(&filter).await {
+        Ok(orders) => {
+            let proto = ProtoListOrdersResponse {
+                orders: orders.iter().cloned().map(ProtoOrder::from).collect(),
+            };
+            negotiated_ok(
+                &headers,
+                StatusCode::OK,
+                &proto,
+                &json!({ "orders": orders }),
+            )
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+async fn get_order_by_client_id(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(cid): Path<String>,
+    Query(q): Query<PluginQuery>,
+) -> Response {
+    let plugin = match state.registry.resolve(q.plugin.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return error_response(&state, &headers, e),
+    };
+    match plugin.get_order_by_client_id(&cid).await {
+        Ok(Some(order)) => {
+            let proto = ProtoOrder::from(order.clone());
+            negotiated_ok(&headers, StatusCode::OK, &proto, &order)
+        }
+        Ok(None) => error_response(
+            &state,
+            &headers,
+            GatewayError::NotFound(format!("order with client_order_id {cid:?} not found")),
+        ),
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+async fn list_fills(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<FillsQuery>,
+) -> Response {
+    let plugin = match state.registry.resolve(q.plugin.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return error_response(&state, &headers, e),
+    };
+    let filter = FillFilter {
+        symbol: q.symbol,
+        limit: q.limit,
+    };
+    match plugin.list_fills(&filter).await {
+        Ok(fills) => {
+            state.observe_polled_fills(&plugin.metadata().id, &fills);
+            let proto = ProtoListFillsResponse {
+                fills: fills.iter().cloned().map(ProtoFill::from).collect(),
+            };
+            negotiated_ok(&headers, StatusCode::OK, &proto, &json!({ "fills": fills }))
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+async fn get_asset(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(symbol): Path<String>,
+    Query(q): Query<PluginQuery>,
+) -> Response {
+    let plugin = match state.registry.resolve(q.plugin.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return error_response(&state, &headers, e),
+    };
+    match plugin.get_asset(&symbol).await {
+        Ok(asset) => {
+            let proto = ProtoAsset::from(asset.clone());
+            negotiated_ok(&headers, StatusCode::OK, &proto, &asset)
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+async fn get_clock(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<PluginQuery>,
+) -> Response {
+    let plugin = match state.registry.resolve(q.plugin.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return error_response(&state, &headers, e),
+    };
+    match plugin.get_clock().await {
+        Ok(clock) => {
+            let proto = ProtoMarketClock::from(clock.clone());
+            negotiated_ok(&headers, StatusCode::OK, &proto, &clock)
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct QuotesQuery {
+    #[serde(default)]
+    plugin: Option<String>,
+    #[serde(default)]
+    symbols: Option<String>,
+}
+
+async fn get_latest_quotes(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<QuotesQuery>,
+) -> Response {
+    let plugin = match state.registry.resolve(q.plugin.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return error_response(&state, &headers, e),
+    };
+    let mut syms: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(raw) = q.symbols.as_deref() {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let up = trimmed.to_ascii_uppercase();
+            if seen.insert(up.clone()) {
+                syms.push(up);
+                if syms.len() >= 50 {
+                    break;
+                }
+            }
+        }
+    }
+    match plugin.get_latest_quotes(&syms).await {
+        Ok(quotes) => {
+            let proto = ProtoQuotesResponse {
+                quotes: quotes.iter().cloned().map(ProtoQuote::from).collect(),
+            };
+            let mut by_sym = std::collections::BTreeMap::new();
+            for item in quotes {
+                by_sym.insert(item.symbol.clone(), item);
+            }
+            let json_body = json!({ "quotes": by_sym });
+            negotiated_ok(&headers, StatusCode::OK, &proto, &json_body)
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+async fn submit_order(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<PluginQuery>,
+    body: Bytes,
+) -> Response {
+    let req: OrderRequest = if is_protobuf_request(&headers) {
+        match decode_proto::<ProtoSubmitOrderRequest>(&body).and_then(OrderRequest::try_from) {
+            Ok(r) => r,
+            Err(e) => return error_response(&state, &headers, e),
+        }
+    } else {
+        match serde_json::from_slice::<OrderRequest>(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return error_response(
+                    &state,
+                    &headers,
+                    GatewayError::Validation(format!("invalid order JSON payload: {e}")),
+                );
+            }
+        }
+    };
+
+    match submit_order_checked(&state, q.plugin.as_deref(), &req, false).await {
+        Ok(CheckedOrderSubmission::IdempotentReplay(order)) => {
+            let proto = ProtoOrder::from(order.clone());
+            negotiated_ok(&headers, StatusCode::OK, &proto, &order)
+        }
+        Ok(CheckedOrderSubmission::PendingApproval(pending)) => {
+            let proto = ProtoPendingApprovalOrder::from(pending.as_ref());
+            negotiated_ok(
+                &headers,
+                StatusCode::ACCEPTED,
+                &proto,
+                &json!({
+                    "status": "pending_approval",
+                    "approval": pending,
+                }),
+            )
+        }
+        Ok(CheckedOrderSubmission::Submitted(order)) => {
+            let proto = ProtoOrder::from(order.clone());
+            negotiated_ok(&headers, StatusCode::CREATED, &proto, &order)
+        }
+        Ok(CheckedOrderSubmission::PolicyRejected(decision)) => {
+            if wants_protobuf(&headers) {
+                return error_response(
+                    &state,
+                    &headers,
+                    GatewayError::PolicyRejected(decision.rejection_reasons.join("; ")),
+                );
+            }
+            let mut resp = (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error_code": "policy_rejected",
+                    "detail": decision.rejection_reasons.join("; "),
+                    "canonical_symbol": decision.canonical_symbol,
+                    "verdicts": decision.verdicts,
+                })),
+            )
+                .into_response();
+            apply_security_headers(&mut resp, false);
+            resp
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+async fn cancel_order(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<PluginQuery>,
+) -> Response {
+    let plugin = match state.registry.resolve(q.plugin.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return error_response(&state, &headers, e),
+    };
+    match plugin.cancel_order(&id).await {
+        Ok(()) => {
+            let proto = ProtoCancelOrderResponse {
+                canceled: true,
+                order_id: id.clone(),
+            };
+            negotiated_ok(
+                &headers,
+                StatusCode::OK,
+                &proto,
+                &json!({ "canceled": true, "order_id": id }),
+            )
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+async fn replace_order(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<PluginQuery>,
+    body: Bytes,
+) -> Response {
+    let req: ReplaceOrderRequest = if is_protobuf_request(&headers) {
+        match decode_proto::<ProtoReplaceOrderRequest>(&body).and_then(|p| p.into_domain()) {
+            Ok((_, r)) => r,
+            Err(e) => return error_response(&state, &headers, e),
+        }
+    } else {
+        match serde_json::from_slice::<ReplaceOrderRequest>(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return error_response(
+                    &state,
+                    &headers,
+                    GatewayError::Validation(format!("invalid replace order JSON: {e}")),
+                );
+            }
+        }
+    };
+
+    match replace_order_checked(&state, q.plugin.as_deref(), &id, &req).await {
+        Ok(CheckedOrderReplace::Replaced(order)) => {
+            let order = *order;
+            let proto = ProtoOrder::from(order.clone());
+            negotiated_ok(&headers, StatusCode::OK, &proto, &order)
+        }
+        Ok(CheckedOrderReplace::PolicyRejected(decision)) => {
+            if wants_protobuf(&headers) {
+                return error_response(
+                    &state,
+                    &headers,
+                    GatewayError::PolicyRejected(decision.rejection_reasons.join("; ")),
+                );
+            }
+            let mut resp = (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error_code": "policy_rejected",
+                    "detail": decision.rejection_reasons.join("; "),
+                    "canonical_symbol": decision.canonical_symbol,
+                    "verdicts": decision.verdicts,
+                })),
+            )
+                .into_response();
+            apply_security_headers(&mut resp, false);
+            resp
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+async fn set_kill_switch(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req: KillSwitchRequest = if is_protobuf_request(&headers) {
+        match decode_proto::<ProtoKillSwitchRequest>(&body) {
+            Ok(p) => KillSwitchRequest {
+                enabled: p.enabled,
+                reason: p.reason,
+                allow_risk_reducing_closes: p.allow_risk_reducing_closes,
+            },
+            Err(e) => return error_response(&state, &headers, e),
+        }
+    } else {
+        match serde_json::from_slice::<KillSwitchRequest>(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return error_response(
+                    &state,
+                    &headers,
+                    GatewayError::Validation(format!("invalid kill-switch JSON: {e}")),
+                );
+            }
+        }
+    };
+    match state.set_kill_switch(req.enabled, req.reason, req.allow_risk_reducing_closes) {
+        Ok(updated) => {
+            let proto = ProtoKillSwitchState::from(updated.clone());
+            negotiated_ok(&headers, StatusCode::OK, &proto, &updated)
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+/// Read current persistent User Trading Preferences (`GET /v1/preferences`, Protobuf or JSON).
+async fn get_preferences(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
+    let prefs = state.current_preferences();
+    let proto = ProtoUserTradingPreferences::from(&prefs);
+    negotiated_ok(&headers, StatusCode::OK, &proto, &prefs)
+}
+
+/// Update and persist User Trading Preferences (`PUT /v1/preferences`, Protobuf or JSON).
+async fn put_preferences(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let incoming: UserTradingPreferences = if is_protobuf_request(&headers) {
+        match decode_proto::<ProtoUserTradingPreferences>(&body)
+            .and_then(UserTradingPreferences::try_from)
+        {
+            Ok(p) => p,
+            Err(e) => return error_response(&state, &headers, e),
+        }
+    } else {
+        match serde_json::from_slice::<UserTradingPreferences>(&body) {
+            Ok(p) => p,
+            Err(e) => {
+                return error_response(
+                    &state,
+                    &headers,
+                    GatewayError::Validation(format!("invalid preferences JSON: {e}")),
+                );
+            }
+        }
+    };
+
+    match state.update_preferences(incoming) {
+        Ok(saved) => {
+            let proto = ProtoUserTradingPreferences::from(&saved);
+            negotiated_ok(&headers, StatusCode::OK, &proto, &saved)
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+/// List Stage B pending/resolved operator approval queue (`GET /v1/approvals`).
+async fn list_approvals(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
+    let approvals = state.list_approvals();
+    let proto = ProtoListApprovalsResponse {
+        approvals: approvals.iter().map(ProtoPendingApprovalOrder::from).collect(),
+    };
+    negotiated_ok(
+        &headers,
+        StatusCode::OK,
+        &proto,
+        &json!({ "approvals": approvals }),
+    )
+}
+
+/// Approve a Stage B pending order (`POST /v1/approvals/{id}/approve`) — serialized under
+/// `order_gate_lock` so concurrent approve/reject calls can NEVER race or double-execute, and
+/// re-verifies ALL hard Layer 1 + Layer 2 rules against live broker state before submitting!
+async fn approve_pending_order(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(approval_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let note = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<ApprovalResolutionRequest>(&body)
+            .ok()
+            .and_then(|r| r.note)
+    };
+
+    let _gate = state.order_gate_lock.lock().await;
+    let Some(pending) = state.get_approval(&approval_id) else {
+        return error_response(
+            &state,
+            &headers,
+            GatewayError::NotFound(format!("approval {approval_id:?} not found")),
+        );
+    };
+    if pending.status != ApprovalStatus::Pending {
+        return error_response(
+            &state,
+            &headers,
+            GatewayError::Conflict(format!(
+                "approval {approval_id:?} is already resolved ({:?})",
+                pending.status
+            )),
+        );
+    }
+
+    match submit_order_checked_locked(&state, Some(&pending.plugin_id), &pending.request, true)
+        .await
+    {
+        Ok(CheckedOrderSubmission::Submitted(order))
+        | Ok(CheckedOrderSubmission::IdempotentReplay(order)) => {
+            let resolved = match state.resolve_approval(
+                &approval_id,
+                ApprovalStatus::Approved,
+                note,
+                Some(order.id.clone()),
+            ) {
+                Ok(r) => Some(r),
+                Err(e) => return error_response(&state, &headers, e),
+            };
+            let proto = ProtoOrder::from(order.clone());
+            negotiated_ok(
+                &headers,
+                StatusCode::OK,
+                &proto,
+                &json!({
+                    "approved": true,
+                    "approval": resolved,
+                    "order": order,
+                }),
+            )
+        }
+        Ok(CheckedOrderSubmission::PolicyRejected(decision)) => error_response(
+            &state,
+            &headers,
+            GatewayError::PolicyRejected(decision.rejection_reasons.join("; ")),
+        ),
+        Ok(CheckedOrderSubmission::PendingApproval(_)) => error_response(
+            &state,
+            &headers,
+            GatewayError::Conflict("unexpected recursive pending approval".into()),
+        ),
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+/// Reject a Stage B pending order (`POST /v1/approvals/{id}/reject`) — serialized under
+/// `order_gate_lock` and never calls the broker!
+async fn reject_pending_order(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(approval_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let note = if body.is_empty() {
+        Some("rejected by operator".to_string())
+    } else {
+        serde_json::from_slice::<ApprovalResolutionRequest>(&body)
+            .ok()
+            .and_then(|r| r.note)
+            .or_else(|| Some("rejected by operator".to_string()))
+    };
+    let _gate = state.order_gate_lock.lock().await;
+    let Some(pending) = state.get_approval(&approval_id) else {
+        return error_response(
+            &state,
+            &headers,
+            GatewayError::NotFound(format!("approval {approval_id:?} not found")),
+        );
+    };
+    if pending.status != ApprovalStatus::Pending {
+        return error_response(
+            &state,
+            &headers,
+            GatewayError::Conflict(format!("approval {approval_id:?} already resolved")),
+        );
+    }
+    match state.resolve_approval(&approval_id, ApprovalStatus::Rejected, note, None) {
+        Ok(resolved) => {
+            let proto = ProtoPendingApprovalOrder::from(&resolved);
+            negotiated_ok(&headers, StatusCode::OK, &proto, &resolved)
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+/// List recent secret-redacted Trade Alerts (`GET /v1/alerts`, Protobuf or JSON).
+async fn list_alerts(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<AlertsQuery>,
+) -> Response {
+    let alerts = state.list_alerts(q.limit.unwrap_or(50));
+    let proto = ProtoListTradeAlertsResponse {
+        alerts: alerts.iter().map(ProtoTradeAlert::from).collect(),
+    };
+    negotiated_ok(&headers, StatusCode::OK, &proto, &json!({ "alerts": alerts }))
+}
+
+/// Write-only alert destination registration (`POST /v1/alerts/destinations`) — NEVER echoes URL/token!
+async fn save_alert_destination(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<SaveAlertDestinationRequest>,
+) -> Response {
+    match state.save_alert_destination(req) {
+        Ok(status) => Json(json!({
+            "saved": true,
+            "write_only": true,
+            "revealable": false,
+            "destination": status,
+        }))
+        .into_response(),
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+/// Metadata-only alert destination status (`GET /v1/alerts/destinations/status`) — ZERO secret URL/token!
+async fn alert_destinations_status(State(state): State<Arc<GatewayState>>) -> Response {
+    let destinations = state.list_alert_destination_statuses();
+    Json(json!({
+        "write_only": true,
+        "revealable": false,
+        "notify_hub_configured": state.config.notify_hub.is_some(),
+        "notify_hub_transport": state.config.notify_hub.as_ref().map(|c| c.transport.as_str()),
+        "bark_configured": state.config.bark.is_some(),
+        "bark_preview": state.config.bark.as_ref().map(|c| c.preview.as_str()),
+        "destinations": destinations,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TestAlertRequest {
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Synchronously dispatch a redacted test alert via NotifyHub and/or Bark (`POST /v1/alerts/test`).
+async fn send_test_alert(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    payload: Option<Json<TestAlertRequest>>,
+) -> Response {
+    let msg = payload.and_then(|Json(p)| p.message);
+    match state.send_test_push_alerts(msg.as_deref()).await {
+        Ok(receipts) => {
+            let sent = receipts.iter().any(|r| r.ok);
+            let primary = receipts.first().cloned();
+            Json(json!({
+                "sent": sent,
+                "receipt": primary,
+                "receipts": receipts,
+            }))
+            .into_response()
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+/// Write-only credential save (`POST /v1/credentials`).
+async fn save_credentials(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<SaveCredentialsRequest>,
+) -> Response {
+    if let Err(e) = state.validate_broker_credentials_request(&req) {
+        return error_response(&state, &headers, e);
+    }
+    let status = match state.vault.save_credentials(req) {
+        Ok(st) => st,
+        Err(e) => return error_response(&state, &headers, e),
+    };
+
+    let activated = match state.try_activate_builtin_from_vault(
+        &status.profile_id,
+        &status.plugin_id,
+        status.environment,
+    ) {
+        Ok(v) => v,
+        Err(e) => return error_response(&state, &headers, e),
+    };
+
+    Json(json!({
+        "saved": true,
+        "write_only": true,
+        "revealable": false,
+        "plugin_activated": activated,
+        "status": status,
+    }))
+    .into_response()
+}
+
+/// Metadata-only credential status (`GET /v1/credentials/status`).
+async fn credentials_status(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<CredentialStatusQuery>,
+) -> Response {
+    if let Some(ref pid) = q.profile_id {
+        match state.get_broker_credential_status(pid) {
+            Some(status) => {
+                let proto = ProtoListCredentialsStatusResponse {
+                    write_only: true,
+                    revealable: false,
+                    profiles: vec![status.clone().into()],
+                };
+                negotiated_ok(
+                    &headers,
+                    StatusCode::OK,
+                    &proto,
+                    &json!({
+                        "write_only": true,
+                        "revealable": false,
+                        "profile": status,
+                    }),
+                )
+            }
+            None => error_response(
+                &state,
+                &headers,
+                GatewayError::NotFound(format!("credential profile {pid:?} not configured")),
+            ),
+        }
+    } else {
+        let profiles = state.list_broker_credential_statuses();
+        let proto = ProtoListCredentialsStatusResponse {
+            write_only: true,
+            revealable: false,
+            profiles: profiles.iter().cloned().map(Into::into).collect(),
+        };
+        negotiated_ok(
+            &headers,
+            StatusCode::OK,
+            &proto,
+            &json!({
+                "write_only": true,
+                "revealable": false,
+                "profiles": profiles,
+            }),
+        )
+    }
+}
+
+/// Build the complete Axum router with binary Protobuf `/rpc`, negotiated `/v1/*` endpoints,
+/// User Trading Preferences, Stage B Approval Queue, Trade Alerts, k3s `/healthz` + `/readyz`,
+/// write-only credential vault, embedded zero-leak UI, and security middleware.
+pub fn build_router(state: Arc<GatewayState>) -> Router {
+    Router::new()
+        // Lightweight embedded local control/config UI (write-only credentials, zero reveal)
+        .route("/", get(ui_index))
+        .route("/assets/app.css", get(ui_css))
+        .route("/assets/app.js", get(ui_js))
+        // Kubernetes / k3s liveness & readiness probes
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        // Binary Protobuf RPC endpoint (`quant-agent` <-> gateway, plugins, edge)
+        .route("/rpc", post(protobuf_rpc_endpoint))
+        // Core Trade API Gateway contract (Protobuf via Accept/Content-Type + JSON for local UI)
+        .route("/v1/plugins", get(list_plugins))
+        .route("/v1/account", get(get_account))
+        .route("/v1/positions", get(list_positions))
+        .route("/v1/orders", get(list_orders).post(submit_order))
+        .route(
+            "/v1/orders/by-client-id/{cid}",
+            get(get_order_by_client_id),
+        )
+        .route(
+            "/v1/orders/{id}",
+            delete(cancel_order).patch(replace_order),
+        )
+        .route("/v1/fills", get(list_fills))
+        .route("/v1/assets/{symbol}", get(get_asset))
+        .route("/v1/clock", get(get_clock))
+        .route("/v1/quotes/latest", get(get_latest_quotes))
+        .route("/v1/kill-switch", post(set_kill_switch))
+        // Gateway-enforced User Trading Preferences & Stage B Approval Queue
+        .route("/v1/preferences", get(get_preferences).put(put_preferences))
+        .route("/v1/approvals", get(list_approvals))
+        .route("/v1/approvals/{id}/approve", post(approve_pending_order))
+        .route("/v1/approvals/{id}/reject", post(reject_pending_order))
+        // Secret-redacted Trade Alerts & strictly write-only alert destinations
+        .route("/v1/alerts", get(list_alerts))
+        .route("/v1/alerts/test", post(send_test_alert))
+        .route("/v1/alerts/destinations", post(save_alert_destination))
+        .route("/v1/alerts/destinations/status", get(alert_destinations_status))
+        // STRICT write-only broker credential vault API (ZERO GET secret!)
+        .route("/v1/credentials", post(save_credentials))
+        .route("/v1/credentials/status", get(credentials_status))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_middleware,
+        ))
+        .with_state(state)
+}

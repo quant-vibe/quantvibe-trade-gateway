@@ -1,0 +1,510 @@
+syntax = "proto3";
+
+package quantvibe.trade_gateway.v1;
+
+// Exact fixed-point decimal (value = units + nanos * 10^-9, matching sign).
+// Wire-compatible with quantvibe.v1.DecimalValue — eliminates float drift.
+message DecimalValue {
+  int64 units = 1;
+  int32 nanos = 2;
+}
+
+// UTC timestamp with nanosecond precision.
+message UtcTimestamp {
+  int64 seconds = 1;
+  int32 nanos = 2;
+}
+
+enum ExecutionEnvironment {
+  EXECUTION_ENVIRONMENT_UNSPECIFIED = 0;
+  EXECUTION_ENVIRONMENT_PAPER = 1;
+  EXECUTION_ENVIRONMENT_LIVE = 2;
+}
+
+enum AssetClass {
+  ASSET_CLASS_UNSPECIFIED = 0;
+  ASSET_CLASS_US_EQUITY = 1;
+  ASSET_CLASS_US_OPTION = 2;
+  ASSET_CLASS_CRYPTO = 3;
+  ASSET_CLASS_OTHER = 4;
+}
+
+enum OrderSide {
+  ORDER_SIDE_UNSPECIFIED = 0;
+  ORDER_SIDE_BUY = 1;
+  ORDER_SIDE_SELL = 2;
+}
+
+enum OrderType {
+  ORDER_TYPE_UNSPECIFIED = 0;
+  ORDER_TYPE_MARKET = 1;
+  ORDER_TYPE_LIMIT = 2;
+  ORDER_TYPE_STOP = 3;
+  ORDER_TYPE_STOP_LIMIT = 4;
+  ORDER_TYPE_TRAILING_STOP = 5;
+}
+
+enum OrderClass {
+  ORDER_CLASS_UNSPECIFIED = 0;
+  ORDER_CLASS_SIMPLE = 1;
+  ORDER_CLASS_BRACKET = 2;
+  ORDER_CLASS_OCO = 3;
+  ORDER_CLASS_OTO = 4;
+}
+
+enum TimeInForce {
+  TIME_IN_FORCE_UNSPECIFIED = 0;
+  TIME_IN_FORCE_DAY = 1;
+  TIME_IN_FORCE_GTC = 2;
+  TIME_IN_FORCE_OPG = 3;
+  TIME_IN_FORCE_CLS = 4;
+  TIME_IN_FORCE_IOC = 5;
+  TIME_IN_FORCE_FOK = 6;
+}
+
+enum PositionIntent {
+  POSITION_INTENT_UNSPECIFIED = 0;
+  POSITION_INTENT_BUY_TO_OPEN = 1;
+  POSITION_INTENT_BUY_TO_CLOSE = 2;
+  POSITION_INTENT_SELL_TO_OPEN = 3;
+  POSITION_INTENT_SELL_TO_CLOSE = 4;
+}
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0;
+  ORDER_STATUS_NEW = 1;
+  ORDER_STATUS_SUBMITTED = 2;
+  ORDER_STATUS_PARTIALLY_FILLED = 3;
+  ORDER_STATUS_FILLED = 4;
+  ORDER_STATUS_CANCELED = 5;
+  ORDER_STATUS_EXPIRED = 6;
+  ORDER_STATUS_REJECTED = 7;
+}
+
+enum PluginTransport {
+  PLUGIN_TRANSPORT_UNSPECIFIED = 0;
+  PLUGIN_TRANSPORT_BUILTIN = 1;
+  PLUGIN_TRANSPORT_STDIO_PROTOBUF = 2;
+  PLUGIN_TRANSPORT_HTTP_PROTOBUF = 3;
+  PLUGIN_TRANSPORT_CLOUDFLARE_WORKER = 4;
+}
+
+message PluginCapabilities {
+  bool supports_paper = 1;
+  bool supports_live = 2;
+  bool supports_equities = 3;
+  bool supports_options = 4;
+  bool supports_fractional = 5;
+  bool supports_extended_hours = 6;
+  bool supports_bracket_orders = 7;
+  bool supports_oco_orders = 8;
+  bool supports_order_replace = 9;
+}
+
+message CredentialFieldSpec {
+  string name = 1;
+  string label = 2;
+  bool required = 3;
+  bool secret = 4;
+  string placeholder = 5;
+}
+
+message PluginMetadata {
+  string id = 1;
+  string name = 2;
+  string version = 3;
+  string protocol_version = 4;
+  PluginTransport transport = 5;
+  ExecutionEnvironment environment = 6;
+  string description = 7;
+  PluginCapabilities capabilities = 8;
+  repeated CredentialFieldSpec credential_fields = 9;
+}
+
+message ListPluginsResponse {
+  string default_plugin = 1;
+  repeated PluginMetadata plugins = 2;
+}
+
+message HealthStatus {
+  bool ok = 1;
+  string plugin_id = 2;
+  ExecutionEnvironment environment = 3;
+  string message = 4;
+  optional uint64 latency_ms = 5;
+}
+
+message Account {
+  string plugin_id = 1;
+  ExecutionEnvironment environment = 2;
+  string account_id = 3;
+  string account_label = 4;
+  string status = 5;
+  string currency = 6;
+  DecimalValue cash = 7;
+  DecimalValue buying_power = 8;
+  DecimalValue equity = 9;
+  optional DecimalValue non_marginable_buying_power = 10;
+  optional DecimalValue last_equity = 11;
+  uint32 options_trading_level = 12;
+  bool shorting_enabled = 13;
+  bool trading_blocked = 14;
+  bool account_blocked = 15;
+  bool trade_suspended_by_user = 16;
+  bool pattern_day_trader = 17;
+  uint32 daytrade_count = 18;
+}
+
+message Position {
+  string symbol = 1;
+  string broker_symbol = 2;
+  AssetClass asset_class = 3;
+  string asset_class_other = 4;
+  DecimalValue qty = 5;
+  DecimalValue avg_entry_price = 6;
+  DecimalValue current_price = 7;
+  DecimalValue market_value = 8;
+  DecimalValue unrealized_pl = 9;
+  optional DecimalValue cost_basis = 10;
+}
+
+message ListPositionsResponse {
+  repeated Position positions = 1;
+}
+
+message TakeProfitSpec {
+  DecimalValue limit_price = 1;
+}
+
+message StopLossSpec {
+  DecimalValue stop_price = 1;
+  optional DecimalValue limit_price = 2;
+}
+
+message Order {
+  string id = 1;
+  string client_order_id = 2;
+  string plugin_id = 3;
+  string symbol = 4;
+  string broker_symbol = 5;
+  AssetClass asset_class = 6;
+  string asset_class_other = 7;
+  OrderSide side = 8;
+  OrderType order_type = 9;
+  OrderClass order_class = 10;
+  TimeInForce time_in_force = 11;
+  optional DecimalValue qty = 12;
+  optional DecimalValue notional = 13;
+  DecimalValue filled_qty = 14;
+  optional DecimalValue filled_avg_price = 15;
+  optional DecimalValue limit_price = 16;
+  optional DecimalValue stop_price = 17;
+  bool extended_hours = 18;
+  OrderStatus status = 19;
+  string raw_status = 20;
+  PositionIntent position_intent = 21;
+  string submitted_at_utc = 22;
+  string filled_at_utc = 23;
+}
+
+message ListOrdersResponse {
+  repeated Order orders = 1;
+}
+
+message Fill {
+  string id = 1;
+  string order_id = 2;
+  string client_order_id = 3;
+  string plugin_id = 4;
+  string symbol = 5;
+  string broker_symbol = 6;
+  OrderSide side = 7;
+  DecimalValue qty = 8;
+  DecimalValue price = 9;
+  string executed_at_utc = 10;
+}
+
+message ListFillsResponse {
+  repeated Fill fills = 1;
+}
+
+message Asset {
+  string symbol = 1;
+  string broker_symbol = 2;
+  AssetClass asset_class = 3;
+  string asset_class_other = 4;
+  string name = 5;
+  string exchange = 6;
+  string status = 7;
+  bool tradable = 8;
+  bool marginable = 9;
+  bool shortable = 10;
+  bool easy_to_borrow = 11;
+  bool fractionable = 12;
+  bool overnight_tradable = 13;
+}
+
+// US Equity & Options 23/5 & 24/5 market clock snapshot returned by GET /v1/clock and GetClock RPC.
+message MarketClock {
+  string timestamp_utc = 1;
+  bool is_open = 2;
+  string next_open_utc = 3;
+  string next_close_utc = 4;
+  string session_phase = 5; // "regular" | "pre_market" | "after_hours" | "overnight" | "maintenance_break" | "closed"
+  bool can_trade_equities = 6;
+  bool can_trade_options = 7;
+  bool is_extended_hours = 8;
+  string schedule_mode = 9; // "23_5" | "24_5_ats" | "legacy_16h"
+}
+
+message GetClockRequest {}
+
+message GetClockResponse {
+  MarketClock clock = 1;
+}
+
+message Quote {
+  string symbol = 1;
+  optional DecimalValue bid_price = 2;
+  optional DecimalValue ask_price = 3;
+  optional DecimalValue last_price = 4;
+  string timestamp_utc = 5;
+}
+
+message QuotesResponse {
+  repeated Quote quotes = 1;
+}
+
+message SubmitOrderRequest {
+  string plugin_id = 1;
+  string symbol = 2;
+  AssetClass asset_class = 3;
+  OrderSide side = 4;
+  OrderType order_type = 5;
+  OrderClass order_class = 6;
+  TimeInForce time_in_force = 7;
+  optional DecimalValue qty = 8;
+  optional DecimalValue notional = 9;
+  optional DecimalValue limit_price = 10;
+  optional DecimalValue stop_price = 11;
+  optional DecimalValue trail_percent = 12;
+  optional DecimalValue trail_price = 13;
+  bool extended_hours = 14;
+  string client_order_id = 15;
+  PositionIntent position_intent = 16;
+  optional TakeProfitSpec take_profit = 17;
+  optional StopLossSpec stop_loss = 18;
+  optional DecimalValue reference_price = 19;
+  map<string, string> extra = 20;
+}
+
+message ReplaceOrderRequest {
+  string order_id = 1;
+  string plugin_id = 2;
+  optional DecimalValue qty = 3;
+  TimeInForce time_in_force = 4;
+  optional DecimalValue limit_price = 5;
+  optional DecimalValue stop_price = 6;
+  optional DecimalValue trail = 7;
+  string client_order_id = 8;
+}
+
+message ListOrdersRequest {
+  string status = 1;
+  uint32 limit = 2;
+  repeated string symbols = 3;
+}
+
+message ListFillsRequest {
+  string symbol = 1;
+  uint32 limit = 2;
+}
+
+message GetAssetRequest {
+  string symbol = 1;
+}
+
+message CancelOrderRequest {
+  string order_id = 1;
+}
+
+message CancelOrderResponse {
+  bool canceled = 1;
+  string order_id = 2;
+}
+
+message GetOrderByClientIdRequest {
+  string client_order_id = 1;
+}
+
+message GetOrderByClientIdResponse {
+  bool found = 1;
+  optional Order order = 2;
+}
+
+message KillSwitchRequest {
+  bool enabled = 1;
+  string reason = 2;
+  bool allow_risk_reducing_closes = 3;
+}
+
+message KillSwitchState {
+  bool enabled = 1;
+  string reason = 2;
+  bool allow_risk_reducing_closes = 3;
+  string updated_at_utc = 4;
+}
+
+// Write-only credential metadata (ZERO secret bytes, ZERO prefixes, ZERO suffixes).
+message CredentialStatus {
+  string profile_id = 1;
+  string plugin_id = 2;
+  ExecutionEnvironment environment = 3;
+  bool configured = 4;
+  repeated string field_names = 5;
+  string updated_at_utc = 6;
+  uint64 revision = 7;
+  bool write_only = 8;
+  bool revealable = 9;
+}
+
+message ListCredentialsStatusResponse {
+  bool write_only = 1;
+  bool revealable = 2;
+  repeated CredentialStatus profiles = 3;
+}
+
+message Empty {}
+
+// Structured error returned inside PluginRpcResponse and HTTP Protobuf errors.
+message GatewayRpcError {
+  string error_code = 1;
+  uint32 http_status = 2;
+  string message = 3;
+}
+
+// Unified Protobuf RPC request envelope used for:
+// - HTTP POST /rpc (`Content-Type: application/x-protobuf`)
+// - Length-delimited stdio plugin streams
+// - Cloudflare Worker broker plugin endpoints
+message PluginRpcRequest {
+  string protocol_version = 1;
+  uint64 request_id = 2;
+  string plugin_id = 3;
+  oneof payload {
+    Empty metadata = 10;
+    Empty health = 11;
+    Empty get_account = 12;
+    Empty list_positions = 13;
+    ListOrdersRequest list_orders = 14;
+    ListFillsRequest list_fills = 15;
+    GetAssetRequest get_asset = 16;
+    SubmitOrderRequest submit_order = 17;
+    CancelOrderRequest cancel_order = 18;
+    ReplaceOrderRequest replace_order = 19;
+    GetOrderByClientIdRequest get_order_by_client_id = 20;
+    KillSwitchRequest set_kill_switch = 21;
+    Empty get_credentials_status = 22;
+    GetClockRequest get_clock = 23;
+  }
+}
+
+message PluginRpcResponse {
+  string protocol_version = 1;
+  uint64 request_id = 2;
+  oneof payload {
+    GatewayRpcError error = 9;
+    PluginMetadata metadata = 10;
+    HealthStatus health = 11;
+    Account account = 12;
+    ListPositionsResponse positions = 13;
+    ListOrdersResponse orders = 14;
+    ListFillsResponse fills = 15;
+    Asset asset = 16;
+    Order order = 17;
+    CancelOrderResponse cancel_order = 18;
+    GetOrderByClientIdResponse order_by_client_id = 20;
+    KillSwitchState kill_switch = 21;
+    ListCredentialsStatusResponse credentials_status = 22;
+    GetClockResponse clock = 23;
+  }
+}
+
+// Asynchronous fill & audit event message for Cloudflare Queues / event streaming.
+// Security invariant: NEVER contains API keys, tokens, or raw credentials.
+message FillAuditEvent {
+  string event_id = 1;
+  string event_kind = 2; // "order_submitted" | "fill" | "canceled" | "policy_rejected" | "kill_switch"
+  string plugin_id = 3;
+  ExecutionEnvironment environment = 4;
+  string account_scope = 5;
+  string client_order_id = 6;
+  string broker_order_id = 7;
+  string symbol = 8;
+  string broker_symbol = 9;
+  OrderSide side = 10;
+  optional DecimalValue qty = 11;
+  optional DecimalValue price = 12;
+  string status = 13;
+  string detail = 14;
+  UtcTimestamp occurred_at_utc = 15;
+}
+
+// Persistent non-secret user trading preferences enforced in the common gateway layer.
+message UserTradingPreferences {
+  repeated string allowed_symbols = 1;
+  repeated string blocked_symbols = 2;
+  bool allow_equities = 3;
+  bool allow_options = 4;
+  bool allow_short_equity = 5;
+  bool allow_extended_hours = 6;
+  bool allow_fractional_shares = 7;
+  bool allow_naked_short_calls = 8;
+  DecimalValue max_order_notional = 9;
+  DecimalValue max_single_position_pct = 10;
+  DecimalValue max_daily_loss = 11;
+  DecimalValue max_drawdown_pct = 12;
+  uint32 max_orders_per_day = 13;
+  bool require_approval = 14;
+  optional DecimalValue approval_threshold_usd = 15;
+  string updated_at_utc = 16;
+  // Mandatory broker-native bracket protection on opening equity entries (defaults true if omitted).
+  optional bool require_bracket_on_entry = 17;
+}
+
+// Secret-redacted trade & guardrail lifecycle alert emitted inside the gateway.
+message TradeAlert {
+  string alert_id = 1;
+  string kind = 2;
+  string plugin_id = 3;
+  ExecutionEnvironment environment = 4;
+  string symbol = 5;
+  string client_order_id = 6;
+  string broker_order_id = 7;
+  optional DecimalValue notional = 8;
+  string detail = 9;
+  string occurred_at_utc = 10;
+}
+
+message ListTradeAlertsResponse {
+  repeated TradeAlert alerts = 1;
+}
+
+message PendingApprovalOrder {
+  string approval_id = 1;
+  string plugin_id = 2;
+  ExecutionEnvironment environment = 3;
+  string canonical_symbol = 4;
+  optional DecimalValue estimated_notional = 5;
+  string reason = 6;
+  string status = 7;
+  string created_at_utc = 8;
+  string resolved_at_utc = 9;
+  string resolution_note = 10;
+  string broker_order_id = 11;
+  SubmitOrderRequest request = 12;
+}
+
+message ListApprovalsResponse {
+  repeated PendingApprovalOrder approvals = 1;
+}

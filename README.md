@@ -1,0 +1,129 @@
+# QuantVibe Trade Gateway
+
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
+An open-source, standalone, **pure-Rust** trade execution API gateway — the **sole, authoritative trade enforcement & broker-custody boundary**. It combines a **Protobuf (`application/x-protobuf`)** broker plugin architecture, a non-bypassable **two-layer validation & enforcement pipeline**, gateway-enforced **User Trading Preferences**, a **Stage B Operator Approval Queue**, secret-redacted **Trade Alerts**, built-in **Alpaca**, **Robinhood**, and **PaperSim** plugins, permanent `BRK.B` / `BF.B` US share-class normalization, and a **strictly write-only encrypted (`0600`) credential vault**.
+
+---
+
+## Strict 3-Container Secret Boundary
+
+All trades MUST pass through `quantvibe-trade-gateway`. Credentials are strictly partitioned across three isolated containers so a compromise in one layer can never expose another layer's keys:
+
+| Container | Holds Exclusively | Never Holds |
+| --- | --- | --- |
+| **`quantvibe-trade-gateway`** (this repo, distroless Rust) | **Broker API keys** (`ALPACA_*`, `ROBINHOOD_*`), encrypted `0600` vault key, write-only alert webhook secrets | LLM API keys, `QUANTVIBE_API_KEY` |
+| **`quant-agent`** (trading runtime) | Per-user **`QUANTVIBE_API_KEY`** + **`TRADE_GATEWAY_AUTH_TOKEN`** (submits all orders over authenticated Binary Protobuf `POST /rpc`) | Raw broker API keys, LLM API keys |
+| **`agent-acp` / `agent-codex`** (optional isolated AI sidecar) | **AI / LLM API keys** | Broker API keys, `QUANTVIBE_API_KEY` |
+
+---
+
+## Deployment Topology
+
+### 1. Primary Deployment (Default): User's Own Host via Docker Compose
+
+For full transparency and self-custody, users run `quantvibe-trade-gateway` directly on their own host (`docker-compose.yml`, bound strictly to `127.0.0.1:8788` so `quant-agent`'s Control UI can bind `127.0.0.1:8787`). The user owns their broker keys, sets their own trading preferences and approval thresholds, receives immediate trade alerts, and holds full responsibility for execution.
+
+```bash
+cp .env.example .env
+# Edit .env to set TRADE_GATEWAY_AUTH_TOKEN and QUANT_GATEWAY_VAULT_KEY
+docker compose up -d --build
+```
+
+Open `http://127.0.0.1:8788/` to save broker keys (strictly write-only — zero reveal), configure trading preferences (including mandatory broker-native GTC brackets on opening equity entries, ON by default), review Stage B pending approvals, register personal alert webhooks/Bark notifications, and inspect redacted trade alerts.
+
+### 2. Secondary Deployment: Isolated Private / Managed Kubernetes (k3s)
+
+For managed or private cluster hosting (e.g., running your live trading account inside a dedicated Kubernetes namespace such as `quantvibe-trader`):
+- Deploy [`deploy/k3s/deployment.yaml`](deploy/k3s/deployment.yaml) using the zero-shell non-root **distroless** Rust image (`gcr.io/distroless/cc-debian12:nonroot`, `USER 1000:1000`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`).
+- Mount live Alpaca credentials (`ALPACA_LIVE_API_KEY`, `ALPACA_LIVE_SECRET_KEY`), `QUANT_GATEWAY_VAULT_KEY`, and `TRADE_GATEWAY_AUTH_TOKEN` via Kubernetes Secret / Vault Agent **exclusively inside the `quantvibe-trade-gateway` pod** (never in `quant-agent`!).
+- `Service` is strictly `ClusterIP` (never exposed via public Ingress); `NetworkPolicy` restricts ingress strictly to `quant-agent` pods and egress to DNS + pinned broker HTTPS (`443`).
+- Built-in Kubernetes probes & lifecycle:
+  - `GET /healthz` — liveness probe
+  - `GET /readyz` — readiness probe (`200 OK` when active broker plugin is healthy, `503 Service Unavailable` otherwise)
+  - Graceful `SIGTERM` + `SIGINT` connection draining
+
+### 3. Optional / Experimental: Cloudflare Workers & Queues (`deploy/cloudflare-worker/`)
+
+`gateway-core`, `gateway-plugin-sdk`, `plugin-alpaca`, and `plugin-robinhood` compile cleanly to **`wasm32-unknown-unknown`** (`--no-default-features`) and include an optional Cloudflare Worker + Queues Protobuf edge adapter in `deploy/cloudflare-worker/` (useful for stateless paper/dry-run edge adapters or async `FillAuditEvent` Queue fan-out).
+
+> **Custody Notice:** Cloudflare Workers is strictly **optional/experimental** and **NOT recommended for live real-money broker credential custody**. Host live accounts on the user's own machine (Docker Compose) or an isolated private k3s cluster (`deploy/k3s/deployment.yaml`).
+
+---
+
+## Key Capabilities
+
+- **Non-Bypassable Two-Layer Validation & Enforcement Pipeline:**
+  - **Layer 1 — Common Layer (`gateway-core`):** Always executes BEFORE any broker plugin hook is called:
+    - Persistent **User Trading Preferences** (`GET`/`PUT /v1/preferences`): allowed/blocked symbols (canonically matching `BRK.B` <-> `BRK-B`, `BF.B` <-> `BF-B`), `allow_equities`, `allow_options`, `allow_short_equity`, `allow_extended_hours`, `allow_fractional_shares`, `max_order_notional`, `max_single_position_pct`, `max_daily_loss`, `max_drawdown_pct`, `max_orders_per_day`, and Stage B `require_approval` / `approval_threshold_usd`.
+    - Fixed-point `10^-9` positive qty/price/notional and cross-leg Bracket / OCO / OTO price geometry checks.
+    - Dual live-execution lock (`QUANT_ALLOW_LIVE_EXECUTION=1` AND `QUANT_CONFIRM_LIVE_EXECUTION=true`), kill switch, idempotent `client_order_id`, short-option collateral exposure, covered-call share encumbrance, and closing over-sell / short-flip prevention.
+  - **Layer 2 — Broker Plugin Layer (`BrokerPlugin`):** Additive broker-specific validation & wire customization (`format_symbol`, `validate_broker_order`, `customize_wire_order`) plus an **anti-weakening guard** proving no plugin can ever mutate validated risk parameters.
+- **Stage B Operator Approval Queue:**
+  - Opening orders matching `require_approval` or `notional >= approval_threshold_usd` are held in the gateway (`202 Accepted`) without touching the broker until explicitly approved (`POST /v1/approvals/{id}/approve`, which re-verifies ALL hard Layer 1 + Layer 2 rules against live broker state!) or rejected (`POST /v1/approvals/{id}/reject`).
+- **Gateway-Enforced Trade Alerts & Personal Push / Webhook / NotifyHub Dispatch:**
+  - Automatically records secret-redacted alerts (`GET /v1/alerts`) on `order_submitted`, `order_filled`, `order_rejected_by_policy`, `order_pending_approval`, `kill_switch_tripped`, `daily_loss_limit_hit`, and `broker_unavailable`.
+  - Register SSRF-validated HTTPS JSON webhooks or **NotifyHub Binary Protobuf** destinations via write-only `POST /v1/alerts/destinations` (`GET /v1/alerts/destinations/status` exposes metadata only — zero webhook URL/token reveal!).
+  - Optional personal **Bark** push alerts via `QUANT_BARK_URL=https://api.day.app/<device_key>` (or an internal cluster Bark server explicitly allowlisted via `QUANT_BARK_ALLOWED_INTERNAL_HOSTS`) and optional **NotifyHub** via explicit `QUANT_NOTIFY_HUB_BASE_URL` + `QUANT_NOTIFY_HUB_API_KEY`. Test end-to-end delivery with `POST /v1/alerts/test`.
+- **Zero-Leak Write-Only Credential Vault (`0600` Encrypted):**
+  - Pure-Rust Encrypt-then-MAC (`AES-128-CBC` + PKCS#7 + `HMAC-SHA256`, domain-separated KDF, CSPRNG IVs, atomic `0600` writes, symlink refusal, key rotation).
+  - **Zero reveal — even to the account owner:** `GET /v1/credentials` returns `405 Method Not Allowed`, `GET /v1/credentials/status` returns metadata only (`write_only: true, revealable: false`), and an active DLP scrubber strips saved secrets from every error response even if an upstream broker echoes them back.
+- **Protobuf-First Plugin Protocol (`proto/quantvibe/trade_gateway/v1/trade_gateway.proto`):**
+  - Binary Protobuf (`Content-Type: application/x-protobuf`) on `POST /rpc` and content-negotiated `/v1/*` routes, plus 4-byte length-delimited binary Protobuf framing for out-of-process stdio plugins (`StdioProtobufPlugin`).
+  - Built-in plugins: `plugin-alpaca`, `plugin-robinhood`, `plugin-papersim`.
+- **Consolidated Execution Core:**
+  - Includes Software-OCO exit monitoring (`gateway_core::oco`), US XNYS market calendar & canonical broker reconciliation (`gateway_core::reconcile`), and Alpaca/Robinhood wire adapters with permanent `BRK.B` / `BF.B` normalization.
+
+---
+
+## HTTP & Protobuf API Reference
+
+| Method & Path | Protocol | Description |
+| --- | --- | --- |
+| `POST /rpc` | `application/x-protobuf` | Primary authenticated Binary Protobuf RPC (`PluginRpcRequest` -> `PluginRpcResponse`, full two-layer policy on `SubmitOrder`) |
+| `GET /` | HTML (strict CSP) | Local control UI (write-only keys, preferences, Stage B approvals, alerts — zero reveal) |
+| `GET /healthz` | JSON | Fast k3s liveness probe |
+| `GET /readyz` | JSON | Strict k3s readiness probe (`200` healthy / `503` degraded) |
+| `GET /v1/plugins` | Protobuf / JSON | List registered built-in and external Protobuf plugins |
+| `GET /v1/account` | Protobuf / JSON | Canonical account balances & health flags (`?plugin=<id>`) |
+| `GET /v1/positions` | Protobuf / JSON | Open positions (`symbol: BRK-B`, `broker_symbol: BRK.B`) |
+| `GET /v1/orders` | Protobuf / JSON | Orders list (`?plugin=&status=&limit=&symbols=`) |
+| `GET /v1/orders/by-client-id/{cid}` | Protobuf / JSON | Idempotent order lookup by `client_order_id` |
+| `GET /v1/fills` | Protobuf / JSON | Execution fills (`?plugin=&symbol=&limit=`) |
+| `GET /v1/assets/{symbol}` | Protobuf / JSON | Asset lookup (accepts both `BRK-B` and `BRK.B`) |
+| `POST /v1/orders` | Protobuf / JSON | Two-layer policy-gated idempotent order submission (`201` submitted / `202` pending approval / `422` rejected) |
+| `PATCH /v1/orders/{id}` | Protobuf / JSON | Replace/modify an open order |
+| `DELETE /v1/orders/{id}` | Protobuf / JSON | Cancel an open order |
+| `POST /v1/kill-switch` | Protobuf / JSON | Arm or disarm emergency trading halt (emits `kill_switch_tripped` alert) |
+| `GET` / `PUT /v1/preferences` | Protobuf / JSON | View & update persistent User Trading Preferences |
+| `GET /v1/approvals` | Protobuf / JSON | List Stage B pending/resolved operator approval queue |
+| `POST /v1/approvals/{id}/approve` | Protobuf / JSON | Approve & submit a Stage B pending order (re-runs full policy) |
+| `POST /v1/approvals/{id}/reject` | Protobuf / JSON | Reject a Stage B pending order |
+| `GET /v1/alerts` | Protobuf / JSON | List secret-redacted Trade & Guardrail Alerts |
+| `POST /v1/alerts/destinations` | JSON (write-only) | Save encrypted webhook / NotifyHub Protobuf destination (zero reveal) |
+| `GET /v1/alerts/destinations/status` | JSON (metadata-only) | List alert destination metadata (`write_only: true, revealable: false`) |
+| `POST /v1/credentials` | JSON (write-only) | Save encrypted `0600` broker credentials (zero reveal) |
+| `GET /v1/credentials/status` | Protobuf / JSON | Metadata-only profile status (`write_only: true, revealable: false`) |
+
+---
+
+## How to Build & Plug In Your Own Broker
+
+1. **Out-of-process Protobuf Plugin (Any Language, Zero Forking):** Generate bindings from `proto/quantvibe/trade_gateway/v1/trade_gateway.proto` and expose either length-delimited stdio Protobuf (`transport: "stdio_protobuf"`) or HTTP `POST /rpc` `application/x-protobuf` (`transport: "http_protobuf"`). Reference your `plugin.json` manifest (see [`examples/robinhood-plugin-manifest/plugin.json`](examples/robinhood-plugin-manifest/plugin.json)) in `config.toml`.
+2. **In-process Rust Plugin (Like `crates/plugin-robinhood`):** Implement `gateway_plugin_sdk::BrokerPlugin` including `format_symbol`, `validate_broker_order`, and `customize_wire_order`.
+
+---
+
+## Verification & Testing
+
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo check --target wasm32-unknown-unknown -p cloudflare-worker-gateway
+```
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). All runtime dependencies use permissive commercial-friendly open-source licenses (`MIT`, `Apache-2.0`, `BSD-*`, `ISC`, `Zlib`, `Unicode-3.0`).

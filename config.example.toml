@@ -1,0 +1,47 @@
+# Example QuantVibe Trade Gateway TOML configuration
+default_plugin = "papersim"
+
+# Optional external plugin.json manifests (`stdio_protobuf`, `http_protobuf`, or `cloudflare_worker`):
+# plugin_manifests = ["./examples/robinhood-plugin-manifest/plugin.json"]
+
+[risk]
+environment = "paper"
+max_order_notional = "25000"
+max_single_position_pct = "0.25"
+max_daily_loss = "2500"
+max_orders_per_day = 100
+allow_short_equity = false
+allow_options = true
+allow_naked_short_calls = false
+allow_extended_hours = true
+allow_fractional_shares = true
+# Mandatory broker-native GTC bracket (take_profit + stop_loss) on opening US equity entries:
+require_bracket_on_entry = true
+# Canonical matching applies automatically (`BRK.B` == `BRK-B`, `BF.B` == `BF-B`):
+allowed_symbols = []
+blocked_symbols = []
+
+# Example inline out-of-process length-delimited Protobuf stdio plugin:
+# [[plugins]]
+# id = "custom-stdio-broker"
+# name = "Custom Stdio Protobuf Broker"
+# version = "0.1.0"
+# protocol_version = "1.0"
+# transport = "stdio_protobuf"
+# environment = "paper"
+# description = "Out-of-process custom broker adapter speaking length-delimited Protobuf"
+# command = "/usr/local/bin/my-broker-plugin"
+# args = ["--paper"]
+# timeout_ms = 15000
+
+# Example inline Cloudflare Worker Protobuf edge plugin:
+# [[plugins]]
+# id = "alpaca-cf-edge"
+# name = "Alpaca Cloudflare Worker Plugin"
+# version = "0.1.0"
+# protocol_version = "1.0"
+# transport = "cloudflare_worker"
+# environment = "paper"
+# description = "Edge broker plugin hosted on Cloudflare Workers speaking application/x-protobuf"
+# endpoint_url = "https://quantvibe-trade-gateway-edge.example.workers.dev/rpc"
+# timeout_ms = 15000

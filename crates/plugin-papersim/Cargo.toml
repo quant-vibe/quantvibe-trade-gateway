@@ -1,0 +1,16 @@
+[package]
+name = "plugin-papersim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic zero-key local paper-trading simulator plugin implementing the QuantVibe BrokerPlugin contract"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+gateway-core = { path = "../gateway-core" }
+gateway-plugin-sdk = { path = "../gateway-plugin-sdk" }
+tokio.workspace = true
+uuid.workspace = true

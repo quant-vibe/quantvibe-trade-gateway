@@ -1,0 +1,23 @@
+[package]
+name = "gateway-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WASM-ready versioned BrokerPlugin trait, two-layer validation pipeline, binary Protobuf RPC protocol (HTTP application/x-protobuf + length-delimited stdio + Cloudflare Worker), and PluginRegistry"
+
+[features]
+default = ["native"]
+native = ["gateway-core/native", "dep:reqwest", "dep:tokio"]
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+gateway-core = { path = "../gateway-core", default-features = false }
+prost.workspace = true
+reqwest = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, optional = true }
+url.workspace = true

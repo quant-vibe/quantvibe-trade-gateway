@@ -1,0 +1,23 @@
+[package]
+name = "plugin-alpaca"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WASM-ready Alpaca Trading API v2 broker plugin with strict Paper/Live PK*/AK* endpoint pinning, BRK.B wire normalization, broker-layer validation hooks, and retry-safe idempotency"
+
+[features]
+default = ["native"]
+native = ["gateway-core/native", "gateway-plugin-sdk/native", "dep:reqwest", "dep:tokio"]
+
+[dependencies]
+async-trait.workspace = true
+gateway-core = { path = "../gateway-core", default-features = false }
+gateway-plugin-sdk = { path = "../gateway-plugin-sdk", default-features = false }
+percent-encoding.workspace = true
+reqwest = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, optional = true }
+url.workspace = true

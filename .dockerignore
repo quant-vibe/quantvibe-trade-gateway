@@ -1,0 +1,7 @@
+.git
+.env
+.env.*
+target
+vault
+*.log
+.DS_Store

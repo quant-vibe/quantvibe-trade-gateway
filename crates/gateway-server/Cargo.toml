@@ -1,0 +1,45 @@
+[package]
+name = "gateway-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust Axum HTTP Protobuf & JSON trade API gateway binary with two-layer validation pipeline, plugin registry, write-only encrypted vault, and zero-leak local status UI"
+
+[lib]
+name = "gateway_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quantvibe-trade-gateway"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+clap.workspace = true
+gateway-core = { path = "../gateway-core" }
+gateway-plugin-sdk = { path = "../gateway-plugin-sdk" }
+hex.workspace = true
+hmac.workspace = true
+plugin-alpaca = { path = "../plugin-alpaca" }
+plugin-papersim = { path = "../plugin-papersim" }
+plugin-robinhood = { path = "../plugin-robinhood" }
+prost.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true
