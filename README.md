@@ -31,7 +31,20 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Open `http://127.0.0.1:8788/` to save broker keys (strictly write-only — zero reveal), configure trading preferences (including mandatory broker-native GTC brackets on opening equity entries, ON by default), review Stage B pending approvals, register personal alert webhooks/Bark notifications, and inspect redacted trade alerts.
+Open `http://127.0.0.1:8788/` to save broker keys (strictly write-only — zero reveal), configure trading preferences (including mandatory broker-native GTC brackets on opening equity entries and the default-`block` 30-day IRS wash-sale guard), review Stage B pending approvals, register personal alert webhooks/Bark notifications, and inspect redacted trade alerts.
+
+#### Full Suite on a NAS (Pair with `quant-agent`)
+
+For a turnkey NAS deployment that pairs `quantvibe-trade-gateway` (`127.0.0.1:8788`) with `quant-agent` (`127.0.0.1:8787`) and an optional isolated AI sidecar, follow the complete 6-step NAS guide in **[`quantvibe-agent` — Full Suite Setup on a NAS](https://github.com/quant-vibe/quantvibe-agent#full-suite-setup-on-a-nas-just-works--step-by-step)**:
+
+1. **Generate tokens on your NAS:** Create a shared random `TRADE_GATEWAY_AUTH_TOKEN` (`>= 16` chars, e.g. `openssl rand -hex 24`) matching `quant-agent`'s `TRADE_GATEWAY_TOKEN`, plus `QUANT_GATEWAY_VAULT_KEY` (`openssl rand -hex 24`) in a `chmod 0600` `.env.gateway` file.
+2. **Start the full stack:** Run `docker compose -f docker-compose.byoa.yml up -d` from `quantvibe-agent` (both multi-arch `linux/amd64` + `linux/arm64` images pull automatically from Docker Hub).
+3. **Tunnel to the Gateway UI safely from your workstation:**
+   ```bash
+   ssh -N -L 8787:127.0.0.1:8787 -L 8788:127.0.0.1:8788 user@your-nas
+   ```
+   Open `http://127.0.0.1:8788/` to save your Alpaca Paper (`PK...`) or Live (`AK...`) keys, pick **Wash-Sale Guard (30-Day IRS)** (`Block` default or `Warn`), and verify `curl -fsS http://127.0.0.1:8788/readyz` plus `connected to Alpaca trade_updates WebSocket stream` in logs.
+4. **AI sidecar credentials stay strictly outside the gateway:** If you add a 3rd AI container, `agent-acp` uses your mounted/secret-staged logged-in ACP CLI OAuth JSON (**no cloud studio or LLM API key needed**), while `agent-codex` uses `OPENAI_API_KEY` only.
 
 ### 2. Secondary Deployment: Isolated Private / Managed Kubernetes (k3s)
 
