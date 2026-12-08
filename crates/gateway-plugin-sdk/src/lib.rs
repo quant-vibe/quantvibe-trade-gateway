@@ -15,7 +15,7 @@ pub mod stdio_proto;
 
 pub use contract::{
     BrokerPlugin, CredentialFieldSpec, PluginManifest, PluginMetadata, PluginTransport,
-    PLUGIN_PROTOCOL_VERSION,
+    TradeUpdatesStreamSpec, PLUGIN_PROTOCOL_VERSION,
 };
 #[cfg(feature = "native")]
 pub use http_proto::{validate_http_plugin_url, HttpProtobufPlugin};

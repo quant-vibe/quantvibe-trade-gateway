@@ -205,6 +205,8 @@ message Order {
   PositionIntent position_intent = 21;
   string submitted_at_utc = 22;
   string filled_at_utc = 23;
+  string parent_order_id = 24;
+  repeated Order legs = 25;
 }
 
 message ListOrdersResponse {
@@ -307,6 +309,7 @@ message ReplaceOrderRequest {
   optional DecimalValue stop_price = 6;
   optional DecimalValue trail = 7;
   string client_order_id = 8;
+  optional DecimalValue stop_limit_price = 9;
 }
 
 message ListOrdersRequest {

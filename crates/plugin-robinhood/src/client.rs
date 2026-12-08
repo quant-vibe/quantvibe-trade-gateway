@@ -631,6 +631,8 @@ impl RobinhoodPlugin {
             position_intent: None,
             submitted_at_utc: wire.created_at,
             filled_at_utc: None,
+            parent_order_id: None,
+            legs: Vec::new(),
         })
     }
 }
@@ -950,7 +952,7 @@ impl BrokerPlugin for RobinhoodPlugin {
             time_in_force: request.time_in_force.unwrap_or(orig.time_in_force),
             qty: request.qty.or(orig.qty),
             notional: orig.notional,
-            limit_price: request.limit_price.or(orig.limit_price),
+            limit_price: request.effective_limit_price().or(orig.limit_price),
             stop_price: request.stop_price.or(orig.stop_price),
             trail_percent: None,
             trail_price: None,

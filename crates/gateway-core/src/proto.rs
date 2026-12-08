@@ -757,6 +757,10 @@ pub struct ProtoOrder {
     pub submitted_at_utc: String,
     #[prost(string, tag = "23")]
     pub filled_at_utc: String,
+    #[prost(string, tag = "24")]
+    pub parent_order_id: String,
+    #[prost(message, repeated, tag = "25")]
+    pub legs: Vec<ProtoOrder>,
 }
 
 impl From<Order> for ProtoOrder {
@@ -786,6 +790,8 @@ impl From<Order> for ProtoOrder {
             position_intent: ProtoPositionIntent::from_opt(o.position_intent),
             submitted_at_utc: o.submitted_at_utc.unwrap_or_default(),
             filled_at_utc: o.filled_at_utc.unwrap_or_default(),
+            parent_order_id: o.parent_order_id.unwrap_or_default(),
+            legs: o.legs.into_iter().map(ProtoOrder::from).collect(),
         }
     }
 }
@@ -794,6 +800,11 @@ impl TryFrom<ProtoOrder> for Order {
     type Error = GatewayError;
 
     fn try_from(o: ProtoOrder) -> Result<Self, Self::Error> {
+        let legs: Vec<Order> = o
+            .legs
+            .into_iter()
+            .map(Order::try_from)
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             id: o.id,
             client_order_id: o.client_order_id,
@@ -817,6 +828,8 @@ impl TryFrom<ProtoOrder> for Order {
             position_intent: ProtoPositionIntent::to_opt(o.position_intent),
             submitted_at_utc: (!o.submitted_at_utc.is_empty()).then_some(o.submitted_at_utc),
             filled_at_utc: (!o.filled_at_utc.is_empty()).then_some(o.filled_at_utc),
+            parent_order_id: (!o.parent_order_id.is_empty()).then_some(o.parent_order_id),
+            legs,
         })
     }
 }
@@ -1198,6 +1211,8 @@ pub struct ProtoReplaceOrderRequest {
     pub trail: Option<DecimalValue>,
     #[prost(string, tag = "8")]
     pub client_order_id: String,
+    #[prost(message, optional, tag = "9")]
+    pub stop_limit_price: Option<DecimalValue>,
 }
 
 impl ProtoReplaceOrderRequest {
@@ -1214,6 +1229,7 @@ impl ProtoReplaceOrderRequest {
             stop_price: opt_dec_to_proto(r.stop_price),
             trail: opt_dec_to_proto(r.trail),
             client_order_id: r.client_order_id.clone().unwrap_or_default(),
+            stop_limit_price: opt_dec_to_proto(r.stop_limit_price),
         }
     }
 
@@ -1226,6 +1242,7 @@ impl ProtoReplaceOrderRequest {
                 time_in_force: ProtoTimeInForce::to_opt_domain(self.time_in_force),
                 limit_price: opt_proto_to_dec(self.limit_price)?,
                 stop_price: opt_proto_to_dec(self.stop_price)?,
+                stop_limit_price: opt_proto_to_dec(self.stop_limit_price)?,
                 trail: opt_proto_to_dec(self.trail)?,
                 client_order_id: (!self.client_order_id.is_empty()).then_some(self.client_order_id),
             },

@@ -428,6 +428,10 @@ pub struct AlpacaOrderWire {
     pub submitted_at: Option<String>,
     #[serde(default)]
     pub filled_at: Option<String>,
+    #[serde(default)]
+    pub parent_order_id: Option<String>,
+    #[serde(default)]
+    pub legs: Option<Vec<AlpacaOrderWire>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -456,6 +460,7 @@ pub fn build_alpaca_create_order_wire(request: &OrderRequest) -> AlpacaCreateOrd
     } else {
         Some(request.order_class.as_str())
     };
+    let attach_legs = request.order_class != OrderClass::Simple;
     AlpacaCreateOrderWire {
         symbol: wire_symbol,
         side: request.side.as_str(),
@@ -475,13 +480,21 @@ pub fn build_alpaca_create_order_wire(request: &OrderRequest) -> AlpacaCreateOrd
         },
         client_order_id: request.client_order_id.clone(),
         position_intent: request.position_intent.map(PositionIntent::as_str),
-        take_profit: request.take_profit.as_ref().map(|tp| AlpacaTakeProfitWire {
-            limit_price: tp.limit_price.to_string(),
-        }),
-        stop_loss: request.stop_loss.as_ref().map(|sl| AlpacaStopLossWire {
-            stop_price: sl.stop_price.to_string(),
-            limit_price: sl.limit_price.map(|lp| lp.to_string()),
-        }),
+        take_profit: if attach_legs {
+            request.take_profit.as_ref().map(|tp| AlpacaTakeProfitWire {
+                limit_price: tp.limit_price.to_string(),
+            })
+        } else {
+            None
+        },
+        stop_loss: if attach_legs {
+            request.stop_loss.as_ref().map(|sl| AlpacaStopLossWire {
+                stop_price: sl.stop_price.to_string(),
+                limit_price: sl.limit_price.map(|lp| lp.to_string()),
+            })
+        } else {
+            None
+        },
     }
 }
 
@@ -495,7 +508,7 @@ pub fn build_alpaca_replace_order_wire(request: &ReplaceOrderRequest) -> AlpacaR
     AlpacaReplaceOrderWire {
         qty: request.qty.map(|v| v.to_string()),
         time_in_force: request.time_in_force.map(TimeInForce::as_str),
-        limit_price: request.limit_price.map(|v| v.to_string()),
+        limit_price: request.effective_limit_price().map(|v| v.to_string()),
         stop_price: request.stop_price.map(|v| v.to_string()),
         trail: request.trail.map(|v| v.to_string()),
         client_order_id: request.client_order_id.clone(),
@@ -624,11 +637,34 @@ pub fn parse_alpaca_positions_json(raw_json: &str) -> Result<Vec<Position>, Gate
 }
 
 pub fn map_alpaca_order(wire: AlpacaOrderWire, plugin_id: &str) -> Result<Order, GatewayError> {
+    map_alpaca_order_with_parent(wire, plugin_id, None)
+}
+
+fn map_alpaca_order_with_parent(
+    wire: AlpacaOrderWire,
+    plugin_id: &str,
+    inherited_parent_id: Option<&str>,
+) -> Result<Order, GatewayError> {
     let broker_symbol = wire.symbol.trim().to_ascii_uppercase();
     let canonical = canonicalize_symbol(&broker_symbol);
     let raw_status = wire.status.clone();
+    let order_id = wire.id;
+    let parent_order_id = wire
+        .parent_order_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| inherited_parent_id.map(str::to_string));
+    let mut legs = Vec::new();
+    if let Some(raw_legs) = wire.legs {
+        for leg in raw_legs {
+            legs.push(map_alpaca_order_with_parent(
+                leg,
+                plugin_id,
+                Some(&order_id),
+            )?);
+        }
+    }
     Ok(Order {
-        id: wire.id,
+        id: order_id,
         client_order_id: wire.client_order_id,
         plugin_id: plugin_id.to_string(),
         symbol: canonical,
@@ -653,6 +689,8 @@ pub fn map_alpaca_order(wire: AlpacaOrderWire, plugin_id: &str) -> Result<Order,
         position_intent: parse_position_intent(wire.position_intent.as_deref()),
         submitted_at_utc: wire.submitted_at,
         filled_at_utc: wire.filled_at,
+        parent_order_id,
+        legs,
     })
 }
 

@@ -708,7 +708,125 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
         .or(ctx.reference_price)
         .or(order.reference_price);
     match order.order_class {
-        OrderClass::Simple => {}
+        OrderClass::Simple => {
+            // Simple entries (e.g., options or non-bracket brokers) may carry gateway-managed
+            // target exit plans (`take_profit` / `stop_loss`) that the gateway persists write-ahead
+            // before stripping broker-unsupported bracket fields on the wire. Validate prices and
+            // directional geometry deterministically here.
+            if let Some(ref tp) = order.take_profit {
+                if !tp.limit_price.is_positive() {
+                    record(
+                        "simple_exit_plan_positive",
+                        false,
+                        "simple exit plan take_profit.limit_price must be strictly positive"
+                            .to_string(),
+                    );
+                } else if let Some(ref_px) = entry_ref_px {
+                    if order.side == OrderSide::Buy && tp.limit_price <= ref_px {
+                        record(
+                            "simple_exit_plan_geometry",
+                            false,
+                            format!(
+                                "long simple exit plan take_profit ({}) must exceed entry ({ref_px})",
+                                tp.limit_price
+                            ),
+                        );
+                    } else if order.side == OrderSide::Sell && tp.limit_price >= ref_px {
+                        record(
+                            "simple_exit_plan_geometry",
+                            false,
+                            format!(
+                                "short simple exit plan take_profit ({}) must be below entry ({ref_px})",
+                                tp.limit_price
+                            ),
+                        );
+                    }
+                }
+            }
+            if let Some(ref sl) = order.stop_loss {
+                if !sl.stop_price.is_positive() {
+                    record(
+                        "simple_exit_plan_positive",
+                        false,
+                        "simple exit plan stop_loss.stop_price must be strictly positive"
+                            .to_string(),
+                    );
+                } else {
+                    if let Some(sl_lim) = sl.limit_price {
+                        if !sl_lim.is_positive() {
+                            record(
+                                "simple_exit_plan_positive",
+                                false,
+                                "simple exit plan stop_loss.limit_price must be strictly positive"
+                                    .to_string(),
+                            );
+                        } else if order.side == OrderSide::Buy && sl_lim > sl.stop_price {
+                            record(
+                                "simple_exit_plan_geometry",
+                                false,
+                                format!(
+                                    "long simple exit plan stop_loss.limit_price ({sl_lim}) must be <= stop_price ({})",
+                                    sl.stop_price
+                                ),
+                            );
+                        } else if order.side == OrderSide::Sell && sl_lim < sl.stop_price {
+                            record(
+                                "simple_exit_plan_geometry",
+                                false,
+                                format!(
+                                    "short simple exit plan stop_loss.limit_price ({sl_lim}) must be >= stop_price ({})",
+                                    sl.stop_price
+                                ),
+                            );
+                        }
+                    }
+                    if let Some(ref_px) = entry_ref_px {
+                        if order.side == OrderSide::Buy && sl.stop_price >= ref_px {
+                            record(
+                                "simple_exit_plan_geometry",
+                                false,
+                                format!(
+                                    "long simple exit plan stop_loss ({}) must be below entry ({ref_px})",
+                                    sl.stop_price
+                                ),
+                            );
+                        } else if order.side == OrderSide::Sell && sl.stop_price <= ref_px {
+                            record(
+                                "simple_exit_plan_geometry",
+                                false,
+                                format!(
+                                    "short simple exit plan stop_loss ({}) must exceed entry ({ref_px})",
+                                    sl.stop_price
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            if let (Some(ref tp), Some(ref sl)) = (&order.take_profit, &order.stop_loss) {
+                if tp.limit_price.is_positive() && sl.stop_price.is_positive() {
+                    if order.side == OrderSide::Buy && tp.limit_price <= sl.stop_price {
+                        record(
+                            "simple_exit_plan_geometry",
+                            false,
+                            format!(
+                                "long simple exit plan take_profit ({}) must exceed stop_loss ({})",
+                                tp.limit_price, sl.stop_price
+                            ),
+                        );
+                    } else if order.side == OrderSide::Sell && tp.limit_price >= sl.stop_price {
+                        record(
+                            "simple_exit_plan_geometry",
+                            false,
+                            format!(
+                                "short simple exit plan take_profit ({}) must be below stop_loss ({})",
+                                tp.limit_price, sl.stop_price
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         OrderClass::Bracket => match (&order.take_profit, &order.stop_loss) {
             (Some(tp), Some(sl)) => {
                 if !tp.limit_price.is_positive() || !sl.stop_price.is_positive() {
@@ -1806,6 +1924,27 @@ pub fn build_effective_replaced_order_request(
             ));
         }
     }
+    if let Some(slp) = replace.stop_limit_price {
+        if !slp.is_positive() {
+            return Err(GatewayError::Validation(
+                "replace stop_limit_price must be strictly positive".to_string(),
+            ));
+        }
+        if existing.order_type != OrderType::StopLimit {
+            return Err(GatewayError::Validation(format!(
+                "replace stop_limit_price is only valid for stop_limit orders (order {:?} has type={})",
+                existing.id,
+                existing.order_type.as_str()
+            )));
+        }
+        if let Some(lp) = replace.limit_price {
+            if lp != slp {
+                return Err(GatewayError::Validation(format!(
+                    "conflicting replace limit_price ({lp}) and stop_limit_price ({slp})"
+                )));
+            }
+        }
+    }
     if let Some(tr) = replace.trail {
         if !tr.is_positive() {
             return Err(GatewayError::Validation(
@@ -1834,6 +1973,25 @@ pub fn build_effective_replaced_order_request(
     } else {
         None
     };
+    let effective_limit_price = replace
+        .effective_limit_price()
+        .or(existing.limit_price);
+    let effective_stop_price = replace.stop_price.or(existing.stop_price);
+
+    if existing.order_type == OrderType::StopLimit {
+        if let (Some(sp), Some(lp)) = (effective_stop_price, effective_limit_price) {
+            if existing.side == OrderSide::Sell && lp > sp {
+                return Err(GatewayError::Validation(format!(
+                    "sell stop_limit limit_price ({lp}) must be <= stop_price ({sp})"
+                )));
+            }
+            if existing.side == OrderSide::Buy && lp < sp {
+                return Err(GatewayError::Validation(format!(
+                    "buy stop_limit limit_price ({lp}) must be >= stop_price ({sp})"
+                )));
+            }
+        }
+    }
 
     Ok(OrderRequest {
         plugin_id: replace
@@ -1849,8 +2007,8 @@ pub fn build_effective_replaced_order_request(
         time_in_force: replace.time_in_force.unwrap_or(existing.time_in_force),
         qty,
         notional,
-        limit_price: replace.limit_price.or(existing.limit_price),
-        stop_price: replace.stop_price.or(existing.stop_price),
+        limit_price: effective_limit_price,
+        stop_price: effective_stop_price,
         trail_percent: None,
         trail_price,
         extended_hours: existing.extended_hours,
@@ -1858,11 +2016,7 @@ pub fn build_effective_replaced_order_request(
         position_intent: existing.position_intent,
         take_profit: None,
         stop_loss: None,
-        reference_price: replace
-            .limit_price
-            .or(existing.limit_price)
-            .or(replace.stop_price)
-            .or(existing.stop_price),
+        reference_price: effective_limit_price.or(effective_stop_price),
         extra: BTreeMap::new(),
     })
 }

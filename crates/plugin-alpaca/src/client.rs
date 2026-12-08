@@ -14,10 +14,11 @@ use gateway_core::{
     canonicalize_symbol, current_us_market_clock, is_occ_option_symbol, redact_secrets, Account,
     Asset, AssetClass, Fill, FillFilter, FixedDecimal, GatewayError, HealthStatus, LiveQuote,
     MarketClock, Order, OrderFilter, OrderRequest, PluginCapabilities, Position,
-    ReplaceOrderRequest, ScheduleMode,
+    ReplaceOrderRequest, ScheduleMode, SecretString,
 };
 use gateway_plugin_sdk::{
-    BrokerPlugin, CredentialFieldSpec, PluginMetadata, PluginTransport, PLUGIN_PROTOCOL_VERSION,
+    BrokerPlugin, CredentialFieldSpec, PluginMetadata, PluginTransport, TradeUpdatesStreamSpec,
+    PLUGIN_PROTOCOL_VERSION,
 };
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
@@ -448,7 +449,7 @@ impl BrokerPlugin for AlpacaPlugin {
             .unwrap_or("all");
         let limit = filter.limit.unwrap_or(100).clamp(1, 500);
         let mut path = format!(
-            "/v2/orders?status={}&limit={limit}&direction=desc",
+            "/v2/orders?status={}&limit={limit}&direction=desc&nested=true",
             encode_segment(status)
         );
         if !filter.symbols.is_empty() {
@@ -572,5 +573,22 @@ impl BrokerPlugin for AlpacaPlugin {
             Err(GatewayError::NotFound(_)) => Ok(None),
             Err(other) => Err(other),
         }
+    }
+
+    fn trade_updates_stream(&self) -> Option<TradeUpdatesStreamSpec> {
+        let base = self.base_url.trim_end_matches('/');
+        let ws_url = if let Some(rest) = base.strip_prefix("https://") {
+            format!("wss://{rest}/stream")
+        } else if let Some(rest) = base.strip_prefix("http://") {
+            format!("ws://{rest}/stream")
+        } else {
+            return None;
+        };
+        Some(TradeUpdatesStreamSpec::Alpaca {
+            plugin_id: self.config.plugin_id.clone(),
+            ws_url,
+            api_key: SecretString::new(self.config.credentials.api_key()),
+            api_secret: SecretString::new(self.config.credentials.api_secret()),
+        })
     }
 }

@@ -334,6 +334,18 @@ pub struct Order {
     pub submitted_at_utc: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filled_at_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legs: Vec<Order>,
+}
+
+impl Order {
+    /// Returns `true` when this order carries at least one non-terminal child leg
+    /// (e.g., broker-native bracket take-profit or stop-loss leg).
+    pub fn has_active_child_legs(&self) -> bool {
+        self.legs.iter().any(|leg| !leg.status.is_terminal())
+    }
 }
 
 /// Canonical execution fill record.
@@ -450,9 +462,45 @@ pub struct ReplaceOrderRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_price: Option<FixedDecimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_limit_price: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trail: Option<FixedDecimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_order_id: Option<String>,
+}
+
+impl ReplaceOrderRequest {
+    /// Effective limit price sent to brokers (maps `stop_limit_price` cleanly onto `limit_price`
+    /// for `STOP_LIMIT` orders).
+    pub fn effective_limit_price(&self) -> Option<FixedDecimal> {
+        self.stop_limit_price.or(self.limit_price)
+    }
+}
+
+/// Signed programmatic fill callback payload dispatched from `quantvibe-trade-gateway`
+/// to `quant-agent` (`POST /v1/callbacks/order-filled`) whenever a broker order fills.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderFillCallbackEvent {
+    pub fill_id: String,
+    pub order_id: String,
+    pub client_order_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_order_id: Option<String>,
+    pub plugin_id: String,
+    pub symbol: String,
+    pub asset_type: String,
+    pub side: String,
+    pub filled_qty: String,
+    pub filled_avg_price: String,
+    pub order_status: String,
+    pub order_class: String,
+    pub has_active_child_legs: bool,
+    /// Resting exit order ID(s) already armed by `quantvibe-trade-gateway` for this fill.
+    /// When non-empty, downstream agents treat the position as already protected and avoid
+    /// placing duplicate exit orders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub armed_exit_order_ids: Vec<String>,
+    pub occurred_at_utc: String,
 }
 
 /// Query filter for `GET /v1/orders` and `BrokerPlugin::list_orders`.

@@ -10,7 +10,7 @@ use gateway_core::vault::validate_profile_id;
 use gateway_core::{
     canonicalize_symbol, Account, Asset, AssetClass, ExecutionEnvironment, Fill, FillFilter,
     GatewayError, HealthStatus, LiveQuote, MarketClock, Order, OrderFilter, OrderRequest,
-    PluginCapabilities, Position, ReplaceOrderRequest,
+    PluginCapabilities, Position, ReplaceOrderRequest, SecretString,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "native")]
@@ -385,4 +385,37 @@ pub trait BrokerPlugin: Send + Sync {
         &self,
         client_order_id: &str,
     ) -> Result<Option<Order>, GatewayError>;
+
+    /// Optional real-time WebSocket stream specification for push fill updates
+    /// (implemented by Alpaca; other plugins use bounded gateway polling).
+    fn trade_updates_stream(&self) -> Option<TradeUpdatesStreamSpec> {
+        None
+    }
+}
+
+/// Optional real-time broker WebSocket stream descriptor for push trade/fill updates.
+#[derive(Clone)]
+pub enum TradeUpdatesStreamSpec {
+    Alpaca {
+        plugin_id: String,
+        ws_url: String,
+        api_key: SecretString,
+        api_secret: SecretString,
+    },
+}
+
+impl std::fmt::Debug for TradeUpdatesStreamSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Alpaca {
+                plugin_id, ws_url, ..
+            } => f
+                .debug_struct("TradeUpdatesStreamSpec::Alpaca")
+                .field("plugin_id", plugin_id)
+                .field("ws_url", ws_url)
+                .field("api_key", &"[REDACTED]")
+                .field("api_secret", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }

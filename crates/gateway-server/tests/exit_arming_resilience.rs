@@ -1,0 +1,904 @@
+//! Non-happy-path resilience integration tests for Gateway-Owned Write-Ahead Exit Arming:
+//! 1. Container restart mid-flight (write-ahead durability + restart recovery, zero duplicates)
+//! 2. Broker API timeout on exit submit (broker accepted -> adopted by deterministic client_order_id)
+//! 3. Broker transient 503/429 on exit submit (RetryPending backoff + alert + eventual recovery)
+//! 4. Partial fills (3/10 then 7/10) with `replace_order` upsizing clamped <= live position_qty
+//! 5. Multi-day option `DAY` exit expiration & next-open automatic re-arming (preserving AI PATCH price)
+//! 6. Corrupted/truncated `pending_exit_plans.json` quarantine (no crash-loop, no blind dump)
+
+use async_trait::async_trait;
+use axum::http::StatusCode;
+use chrono::Utc;
+use gateway_core::{
+    canonicalize_symbol, is_occ_option_symbol, Account, Asset, AssetClass, ExecutionEnvironment,
+    Fill, FillFilter, FixedDecimal, GatewayError, HealthStatus, MarketClock, Order, OrderClass,
+    OrderFilter, OrderRequest, OrderSide, OrderStatus, OrderType, PluginCapabilities, Position,
+    ReplaceOrderRequest, TimeInForce,
+};
+use gateway_plugin_sdk::{
+    BrokerPlugin, PluginMetadata, PluginRegistry, PluginTransport, PLUGIN_PROTOCOL_VERSION,
+};
+use gateway_server::fill_watcher::poll_plugin_once;
+use gateway_server::{
+    build_router, reconcile_exit_plans_for_plugin, GatewayExitPlanStatus, GatewayServerConfig,
+    GatewayState, PENDING_EXIT_PLANS_FILE_NAME,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use tempfile::tempdir;
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+#[derive(Debug, Default)]
+struct FaultBrokerInner {
+    positions: BTreeMap<String, Position>,
+    orders: Vec<Order>,
+    fills: Vec<Fill>,
+    submitted_wire_requests: Vec<OrderRequest>,
+    replaced_requests: Vec<(String, ReplaceOrderRequest)>,
+    clock_open: bool,
+    /// If > 0, next N exit submissions accept the order internally THEN return Unavailable (timeout).
+    accept_then_timeout_exit_count: usize,
+    /// If > 0, next N exit submissions fail with 503 Unavailable WITHOUT accepting the order.
+    transient_503_exit_count: usize,
+    seq: u64,
+}
+
+struct FaultInjectingBroker {
+    plugin_id: String,
+    capabilities: PluginCapabilities,
+    inner: Mutex<FaultBrokerInner>,
+}
+
+impl FaultInjectingBroker {
+    fn new(plugin_id: &str, supports_bracket: bool, supports_oco: bool) -> Arc<Self> {
+        Arc::new(Self {
+            plugin_id: plugin_id.to_string(),
+            capabilities: PluginCapabilities {
+                supports_paper: true,
+                supports_live: false,
+                supports_equities: true,
+                supports_options: true,
+                supports_fractional: false,
+                supports_extended_hours: true,
+                supports_bracket_orders: supports_bracket,
+                supports_oco_orders: supports_oco,
+                supports_order_replace: true,
+            },
+            inner: Mutex::new(FaultBrokerInner {
+                clock_open: true,
+                ..Default::default()
+            }),
+        })
+    }
+
+    async fn set_clock_open(&self, open: bool) {
+        self.inner.lock().await.clock_open = open;
+    }
+
+    async fn set_accept_then_timeout_exit_count(&self, n: usize) {
+        self.inner.lock().await.accept_then_timeout_exit_count = n;
+    }
+
+    async fn set_transient_503_exit_count(&self, n: usize) {
+        self.inner.lock().await.transient_503_exit_count = n;
+    }
+
+    async fn seed_position(&self, symbol: &str, asset_class: AssetClass, qty: i64, price: &str) {
+        let canon = canonicalize_symbol(symbol);
+        let q = FixedDecimal::from_i64(qty).unwrap();
+        let px = FixedDecimal::from_str_exact(price).unwrap();
+        let mult = if asset_class == AssetClass::UsOption {
+            FixedDecimal::HUNDRED
+        } else {
+            FixedDecimal::ONE
+        };
+        let mv = q.checked_mul(px).unwrap().checked_mul(mult).unwrap();
+        self.inner.lock().await.positions.insert(
+            canon.clone(),
+            Position {
+                symbol: canon.clone(),
+                broker_symbol: canon,
+                asset_class,
+                qty: q,
+                avg_entry_price: px,
+                current_price: px,
+                market_value: mv,
+                unrealized_pl: FixedDecimal::ZERO,
+                cost_basis: Some(mv),
+            },
+        );
+    }
+
+    async fn set_live_position_qty(&self, symbol: &str, qty: i64) {
+        let canon = canonicalize_symbol(symbol);
+        let mut st = self.inner.lock().await;
+        if qty <= 0 {
+            st.positions.remove(&canon);
+        } else if let Some(pos) = st.positions.get_mut(&canon) {
+            pos.qty = FixedDecimal::from_i64(qty).unwrap();
+        }
+    }
+
+    async fn simulate_partial_or_full_fill(&self, order_id: &str, delta_qty: i64, fill_price: &str) {
+        let mut st = self.inner.lock().await;
+        let delta = FixedDecimal::from_i64(delta_qty).unwrap();
+        let px = FixedDecimal::from_str_exact(fill_price).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let seq = {
+            st.seq += 1;
+            st.seq
+        };
+
+        let Some(ord) = st.orders.iter_mut().find(|o| o.id == order_id) else {
+            panic!("order {order_id} not found in FaultInjectingBroker");
+        };
+        ord.filled_qty = ord.filled_qty.checked_add(delta).unwrap();
+        ord.filled_avg_price = Some(px);
+        let total_qty = ord.qty.unwrap_or(delta);
+        if ord.filled_qty >= total_qty {
+            ord.status = OrderStatus::Filled;
+            ord.raw_status = "filled".to_string();
+            ord.filled_at_utc = Some(now.clone());
+        } else {
+            ord.status = OrderStatus::PartiallyFilled;
+            ord.raw_status = "partially_filled".to_string();
+        }
+        let symbol = ord.symbol.clone();
+        let broker_symbol = ord.broker_symbol.clone();
+        let asset_class = ord.asset_class.clone();
+        let side = ord.side;
+        let cid = ord.client_order_id.clone();
+
+        let mult = if asset_class == AssetClass::UsOption {
+            FixedDecimal::HUNDRED
+        } else {
+            FixedDecimal::ONE
+        };
+        let entry = st.positions.entry(symbol.clone()).or_insert_with(|| Position {
+            symbol: symbol.clone(),
+            broker_symbol: broker_symbol.clone(),
+            asset_class: asset_class.clone(),
+            qty: FixedDecimal::ZERO,
+            avg_entry_price: px,
+            current_price: px,
+            market_value: FixedDecimal::ZERO,
+            unrealized_pl: FixedDecimal::ZERO,
+            cost_basis: Some(FixedDecimal::ZERO),
+        });
+        entry.qty = match side {
+            OrderSide::Buy => entry.qty.checked_add(delta).unwrap(),
+            OrderSide::Sell => entry.qty.checked_sub(delta).unwrap(),
+        };
+        entry.current_price = px;
+        entry.market_value = entry.qty.checked_mul(px).unwrap().checked_mul(mult).unwrap();
+        if entry.qty.is_zero() {
+            st.positions.remove(&symbol);
+        }
+
+        st.fills.push(Fill {
+            id: format!("fill-{seq}"),
+            order_id: order_id.to_string(),
+            client_order_id: Some(cid),
+            plugin_id: self.plugin_id.clone(),
+            symbol,
+            broker_symbol,
+            side,
+            qty: delta,
+            price: px,
+            executed_at_utc: now,
+        });
+    }
+
+    async fn expire_order(&self, order_id: &str) {
+        let mut st = self.inner.lock().await;
+        if let Some(ord) = st.orders.iter_mut().find(|o| o.id == order_id) {
+            ord.status = OrderStatus::Expired;
+            ord.raw_status = "expired".to_string();
+        }
+    }
+
+    async fn exit_orders(&self) -> Vec<Order> {
+        self.inner
+            .lock()
+            .await
+            .orders
+            .iter()
+            .filter(|o| o.side == OrderSide::Sell)
+            .cloned()
+            .collect()
+    }
+}
+
+#[async_trait]
+impl BrokerPlugin for FaultInjectingBroker {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            id: self.plugin_id.clone(),
+            name: "FaultInjectingBroker".to_string(),
+            version: "1.0.0".to_string(),
+            protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
+            transport: PluginTransport::Builtin,
+            environment: ExecutionEnvironment::Paper,
+            description: "Deterministic fault-injection test broker".to_string(),
+            capabilities: self.capabilities.clone(),
+            credential_fields: Vec::new(),
+        }
+    }
+
+    fn has_explicit_clock_override(&self) -> bool {
+        true
+    }
+
+    async fn get_clock(&self) -> Result<MarketClock, GatewayError> {
+        let open = self.inner.lock().await.clock_open;
+        Ok(MarketClock {
+            timestamp_utc: Utc::now().to_rfc3339(),
+            is_open: open,
+            next_open_utc: "2026-12-09T14:30:00Z".to_string(),
+            next_close_utc: "2026-12-08T21:00:00Z".to_string(),
+            session_phase: if open {
+                "regular".to_string()
+            } else {
+                "closed".to_string()
+            },
+            can_trade_equities: open,
+            can_trade_options: open,
+            is_extended_hours: false,
+            schedule_mode: "23_5".to_string(),
+        })
+    }
+
+    async fn health(&self) -> Result<HealthStatus, GatewayError> {
+        Ok(HealthStatus {
+            ok: true,
+            plugin_id: self.plugin_id.clone(),
+            environment: ExecutionEnvironment::Paper,
+            message: "ok".to_string(),
+            latency_ms: Some(1),
+        })
+    }
+
+    async fn get_account(&self) -> Result<Account, GatewayError> {
+        Ok(Account {
+            plugin_id: self.plugin_id.clone(),
+            environment: ExecutionEnvironment::Paper,
+            account_id: "PA-FAULT-1".to_string(),
+            account_label: "***LT-1".to_string(),
+            status: "ACTIVE".to_string(),
+            currency: "USD".to_string(),
+            cash: FixedDecimal::from_i64(100_000).unwrap(),
+            buying_power: FixedDecimal::from_i64(100_000).unwrap(),
+            equity: FixedDecimal::from_i64(100_000).unwrap(),
+            non_marginable_buying_power: Some(FixedDecimal::from_i64(100_000).unwrap()),
+            last_equity: Some(FixedDecimal::from_i64(100_000).unwrap()),
+            options_trading_level: 3,
+            shorting_enabled: true,
+            trading_blocked: false,
+            account_blocked: false,
+            trade_suspended_by_user: false,
+            pattern_day_trader: false,
+            daytrade_count: 0,
+        })
+    }
+
+    async fn list_positions(&self) -> Result<Vec<Position>, GatewayError> {
+        Ok(self.inner.lock().await.positions.values().cloned().collect())
+    }
+
+    async fn list_orders(&self, filter: &OrderFilter) -> Result<Vec<Order>, GatewayError> {
+        let st = self.inner.lock().await;
+        let status = filter.status.as_deref().unwrap_or("all");
+        let syms: Vec<String> = filter.symbols.iter().map(|s| canonicalize_symbol(s)).collect();
+        let out: Vec<Order> = st
+            .orders
+            .iter()
+            .filter(|o| match status {
+                "open" => !o.status.is_terminal(),
+                "closed" => o.status.is_terminal(),
+                _ => true,
+            })
+            .filter(|o| syms.is_empty() || syms.contains(&o.symbol))
+            .cloned()
+            .collect();
+        Ok(out)
+    }
+
+    async fn list_fills(&self, filter: &FillFilter) -> Result<Vec<Fill>, GatewayError> {
+        let st = self.inner.lock().await;
+        let sym = filter.symbol.as_deref().map(canonicalize_symbol);
+        let out: Vec<Fill> = st
+            .fills
+            .iter()
+            .rev()
+            .filter(|f| sym.as_deref().is_none_or(|s| s == f.symbol))
+            .cloned()
+            .collect();
+        Ok(out)
+    }
+
+    async fn get_asset(&self, symbol: &str) -> Result<Asset, GatewayError> {
+        let canon = canonicalize_symbol(symbol);
+        let is_opt = is_occ_option_symbol(&canon);
+        Ok(Asset {
+            symbol: canon.clone(),
+            broker_symbol: canon,
+            asset_class: if is_opt {
+                AssetClass::UsOption
+            } else {
+                AssetClass::UsEquity
+            },
+            name: "Mock".to_string(),
+            exchange: "SIM".to_string(),
+            status: "active".to_string(),
+            tradable: true,
+            marginable: !is_opt,
+            shortable: !is_opt,
+            easy_to_borrow: !is_opt,
+            fractionable: !is_opt,
+            overnight_tradable: !is_opt,
+        })
+    }
+
+    async fn submit_order(&self, request: &OrderRequest) -> Result<Order, GatewayError> {
+        let mut st = self.inner.lock().await;
+        let is_exit = request.side == OrderSide::Sell;
+
+        if is_exit && st.transient_503_exit_count > 0 {
+            st.transient_503_exit_count -= 1;
+            return Err(GatewayError::Unavailable(
+                "HTTP 503 upstream broker temporarily unavailable".to_string(),
+            ));
+        }
+
+        if let Some(existing) = st
+            .orders
+            .iter()
+            .find(|o| o.client_order_id == request.client_order_id)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+
+        st.submitted_wire_requests.push(request.clone());
+        st.seq += 1;
+        let id = format!("fb-ord-{}", st.seq);
+        let canon = canonicalize_symbol(&request.symbol);
+        let asset_class = request.asset_class.clone().unwrap_or_else(|| {
+            if is_occ_option_symbol(&canon) {
+                AssetClass::UsOption
+            } else {
+                AssetClass::UsEquity
+            }
+        });
+        let order = Order {
+            id,
+            client_order_id: request.client_order_id.clone(),
+            plugin_id: self.plugin_id.clone(),
+            symbol: canon.clone(),
+            broker_symbol: canon,
+            asset_class,
+            side: request.side,
+            order_type: request.order_type,
+            order_class: request.order_class,
+            time_in_force: request.time_in_force,
+            qty: request.qty,
+            notional: request.notional,
+            filled_qty: FixedDecimal::ZERO,
+            filled_avg_price: None,
+            limit_price: request.limit_price,
+            stop_price: request.stop_price,
+            extended_hours: request.extended_hours,
+            status: OrderStatus::Submitted,
+            raw_status: "accepted".to_string(),
+            position_intent: request.position_intent,
+            submitted_at_utc: Some(Utc::now().to_rfc3339()),
+            filled_at_utc: None,
+            parent_order_id: None,
+            legs: Vec::new(),
+        };
+        st.orders.push(order.clone());
+
+        if is_exit && st.accept_then_timeout_exit_count > 0 {
+            st.accept_then_timeout_exit_count -= 1;
+            return Err(GatewayError::Unavailable(
+                "ambiguous socket timeout after broker accepted order".to_string(),
+            ));
+        }
+
+        Ok(order)
+    }
+
+    async fn cancel_order(&self, order_id: &str) -> Result<(), GatewayError> {
+        let mut st = self.inner.lock().await;
+        if let Some(ord) = st.orders.iter_mut().find(|o| o.id == order_id) {
+            ord.status = OrderStatus::Canceled;
+            ord.raw_status = "canceled".to_string();
+        }
+        Ok(())
+    }
+
+    async fn replace_order(
+        &self,
+        order_id: &str,
+        request: &ReplaceOrderRequest,
+    ) -> Result<Order, GatewayError> {
+        let mut st = self.inner.lock().await;
+        st.replaced_requests.push((order_id.to_string(), request.clone()));
+        st.seq += 1;
+        let new_id = format!("fb-ord-{}", st.seq);
+        let mut replacement = {
+            let old = st
+                .orders
+                .iter_mut()
+                .find(|o| o.id == order_id)
+                .ok_or_else(|| GatewayError::NotFound(format!("order {order_id} not found")))?;
+            old.status = OrderStatus::Canceled;
+            old.raw_status = "replaced".to_string();
+            old.clone()
+        };
+        replacement.id = new_id;
+        replacement.status = OrderStatus::Submitted;
+        replacement.raw_status = "accepted".to_string();
+        if let Some(q) = request.qty {
+            replacement.qty = Some(q);
+        }
+        if let Some(lp) = request.effective_limit_price() {
+            replacement.limit_price = Some(lp);
+        }
+        if let Some(sp) = request.stop_price {
+            replacement.stop_price = Some(sp);
+        }
+        if let Some(tif) = request.time_in_force {
+            replacement.time_in_force = tif;
+        }
+        if let Some(ref cid) = request.client_order_id {
+            replacement.client_order_id = cid.clone();
+        }
+        st.orders.push(replacement.clone());
+        Ok(replacement)
+    }
+
+    async fn get_order_by_client_id(
+        &self,
+        client_order_id: &str,
+    ) -> Result<Option<Order>, GatewayError> {
+        let st = self.inner.lock().await;
+        Ok(st
+            .orders
+            .iter()
+            .rev()
+            .find(|o| o.client_order_id == client_order_id)
+            .cloned())
+    }
+}
+
+async fn start_gateway(
+    vault_dir: std::path::PathBuf,
+    broker: Arc<FaultInjectingBroker>,
+) -> (String, Arc<GatewayState>) {
+    let registry = PluginRegistry::new(&broker.plugin_id);
+    registry.register(broker).unwrap();
+    let mut cfg = GatewayServerConfig::test_paper(vault_dir);
+    cfg.exit_retry_base_delay = std::time::Duration::from_millis(15);
+    let state = GatewayState::new(cfg, registry).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = build_router(state.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (base, state)
+}
+
+#[tokio::test]
+async fn scenario_1_container_restart_write_ahead_recovers_option_exit_without_duplicates() {
+    let dir = tempdir().unwrap();
+    let broker = FaultInjectingBroker::new("alpaca", true, true);
+    let (base1, state1) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let http = reqwest::Client::new();
+
+    // Submit long option BUY_TO_OPEN with take_profit target in the SAME SubmitOrder instruction.
+    let resp = http
+        .post(format!("{base1}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "2",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "cid-opt-restart-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created: Value = resp.json().await.unwrap();
+    let entry_id = created["id"].as_str().unwrap().to_string();
+
+    // Wire request sent to broker MUST be clean `order_class=simple` with broker-unsupported legs stripped!
+    {
+        let wire = &broker.inner.lock().await.submitted_wire_requests[0];
+        assert_eq!(wire.order_class, OrderClass::Simple);
+        assert!(wire.take_profit.is_none());
+        assert!(wire.stop_loss.is_none());
+    }
+    assert!(dir.path().join(PENDING_EXIT_PLANS_FILE_NAME).exists());
+
+    // Simulate container crash: drop first gateway instance completely!
+    drop(state1);
+
+    // While gateway container is dead, broker fills the option entry order!
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 2, "4.00")
+        .await;
+
+    // Boot fresh gateway instance reading the same vault_dir + broker.
+    let (_base2, state2) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+    // Initial startup poll primes seen fills AND reconciles persisted write-ahead plans!
+    let _ = poll_plugin_once(&state2, &plugin).await;
+
+    let exits = broker.exit_orders().await;
+    assert_eq!(exits.len(), 1, "must arm exactly one option SELL_TO_CLOSE exit on restart");
+    assert_eq!(exits[0].order_type, OrderType::Limit);
+    assert_eq!(exits[0].order_class, OrderClass::Simple);
+    assert_eq!(exits[0].time_in_force, TimeInForce::Day);
+    assert_eq!(exits[0].qty, Some(FixedDecimal::from_i64(2).unwrap()));
+    assert_eq!(
+        exits[0].limit_price,
+        Some(FixedDecimal::from_str_exact("6.50").unwrap())
+    );
+    assert_eq!(exits[0].position_intent, Some(gateway_core::PositionIntent::SellToClose));
+
+    // Reconcile again -> ZERO duplicates!
+    reconcile_exit_plans_for_plugin(&state2, &plugin).await;
+    assert_eq!(broker.exit_orders().await.len(), 1);
+}
+
+#[tokio::test]
+async fn scenario_2_ambiguous_broker_timeout_adopts_accepted_exit_with_zero_duplicates() {
+    let dir = tempdir().unwrap();
+    let broker = FaultInjectingBroker::new("robinhood", false, false);
+    broker.set_accept_then_timeout_exit_count(1).await;
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+    let _ = poll_plugin_once(&state, &plugin).await; // prime
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "AAPL",
+            "asset_class": "us_equity",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "5",
+            "limit_price": "200.00",
+            "take_profit": { "limit_price": "220.00" },
+            "client_order_id": "cid-timeout-aapl-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 5, "200.00")
+        .await;
+    let events = poll_plugin_once(&state, &plugin).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].armed_exit_order_ids.len(),
+        1,
+        "ambiguous timeout must adopt already-accepted exit order immediately"
+    );
+
+    // Subsequent reconcile ticks must NEVER place a second sell order!
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert_eq!(broker.exit_orders().await.len(), 1);
+
+    let plans = state.exit_plans.lock().await.list_all();
+    assert_eq!(plans[0].status, GatewayExitPlanStatus::Armed);
+}
+
+#[tokio::test]
+async fn scenario_3_transient_503_enters_retry_pending_alerts_and_recovers() {
+    let dir = tempdir().unwrap();
+    let broker = FaultInjectingBroker::new("robinhood", false, false);
+    broker.set_transient_503_exit_count(3).await;
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+    let _ = poll_plugin_once(&state, &plugin).await;
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "MSFT",
+            "asset_class": "us_equity",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "4",
+            "limit_price": "400.00",
+            "take_profit": { "limit_price": "430.00" },
+            "client_order_id": "cid-503-msft-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 4, "400.00")
+        .await;
+
+    // Attempt 1 (during fill poll) fails with 503 -> RetryPending!
+    let _ = poll_plugin_once(&state, &plugin).await;
+    assert_eq!(
+        state.exit_plans.lock().await.list_all()[0].status,
+        GatewayExitPlanStatus::RetryPending
+    );
+
+    // Attempts 2 & 3 fail with 503 -> triggers critical alert on attempt 3!
+    for _ in 0..2 {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    }
+    let alerts = state.list_alerts(50);
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.detail.contains("[exit_arming_retry]")),
+        "expected critical retry alert after 3 failed attempts"
+    );
+
+    // Attempt 4 succeeds cleanly -> Armed!
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    let plans = state.exit_plans.lock().await.list_all();
+    assert_eq!(plans[0].status, GatewayExitPlanStatus::Armed);
+    assert_eq!(broker.exit_orders().await.len(), 1);
+}
+
+#[tokio::test]
+async fn scenario_4_partial_fills_upsize_single_exit_clamped_to_live_position() {
+    let dir = tempdir().unwrap();
+    let broker = FaultInjectingBroker::new("robinhood", false, false);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+    let _ = poll_plugin_once(&state, &plugin).await;
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "AMD",
+            "asset_class": "us_equity",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "10",
+            "limit_price": "150.00",
+            "take_profit": { "limit_price": "168.00" },
+            "client_order_id": "cid-partial-amd-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Partial fill #1: 3 of 10 shares!
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 3, "150.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+
+    let active_exits_1: Vec<Order> = broker
+        .exit_orders()
+        .await
+        .into_iter()
+        .filter(|o| !o.status.is_terminal())
+        .collect();
+    assert_eq!(active_exits_1.len(), 1);
+    assert_eq!(active_exits_1[0].qty, Some(FixedDecimal::from_i64(3).unwrap()));
+    assert_eq!(
+        state.exit_plans.lock().await.list_all()[0].status,
+        GatewayExitPlanStatus::PartiallyArmed
+    );
+
+    // Partial fill #2: remaining 7 of 10 shares -> position is 10, suppose 2 were manually closed
+    // leaving live position == 8: upsize MUST clamp to 8 (NEVER oversell / short!).
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 7, "150.00")
+        .await;
+    broker.set_live_position_qty("AMD", 8).await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+
+    let active_exits_2: Vec<Order> = broker
+        .exit_orders()
+        .await
+        .into_iter()
+        .filter(|o| !o.status.is_terminal())
+        .collect();
+    assert_eq!(
+        active_exits_2.len(),
+        1,
+        "must maintain exactly ONE active resting exit order via replace_order upsize"
+    );
+    assert_eq!(
+        active_exits_2[0].qty,
+        Some(FixedDecimal::from_i64(8).unwrap()),
+        "upsized exit qty must be strictly clamped <= live broker position_qty"
+    );
+    assert_eq!(broker.inner.lock().await.replaced_requests.len(), 1);
+    assert_eq!(
+        state.exit_plans.lock().await.list_all()[0].status,
+        GatewayExitPlanStatus::Armed
+    );
+}
+
+#[tokio::test]
+async fn scenario_5_multiday_option_day_expiration_rearms_at_next_open_preserving_ai_patch_price() {
+    let dir = tempdir().unwrap();
+    let broker = FaultInjectingBroker::new("alpaca", true, true);
+    broker.set_clock_open(true).await;
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+    let _ = poll_plugin_once(&state, &plugin).await;
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "SPY261218C00600000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "3",
+            "limit_price": "5.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "client_order_id": "cid-multiday-opt-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 3, "5.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+
+    let initial_exit_id = broker
+        .exit_orders()
+        .await
+        .into_iter()
+        .find(|o| !o.status.is_terminal())
+        .unwrap()
+        .id;
+
+    // AI adjusts the option target price from $6.50 -> $7.75 via PATCH /v1/orders/{id}!
+    let patch_resp = http
+        .patch(format!("{base}/v1/orders/{initial_exit_id}"))
+        .json(&json!({ "limit_price": "7.75" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    let replaced_id = patch_resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // End of day (16:00 ET): DAY option order expires while market closes; position still held (suppose 2 left)!
+    broker.set_clock_open(false).await;
+    broker.expire_order(&replaced_id).await;
+    broker.set_live_position_qty("SPY261218C00600000", 2).await;
+
+    // Reconcile overnight while market is CLOSED -> must NOT submit any order!
+    let exit_count_before_open = broker.exit_orders().await.len();
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert_eq!(broker.exit_orders().await.len(), exit_count_before_open);
+
+    // Next morning 09:30 ET: market opens -> gateway AUTOMATICALLY re-arms SELL_TO_CLOSE DAY LIMIT
+    // at AI's UPDATED $7.75 target clamped to current live position (2 contracts)!
+    broker.set_clock_open(true).await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let open_exits: Vec<Order> = broker
+        .exit_orders()
+        .await
+        .into_iter()
+        .filter(|o| !o.status.is_terminal())
+        .collect();
+    assert_eq!(open_exits.len(), 1);
+    assert_eq!(open_exits[0].qty, Some(FixedDecimal::from_i64(2).unwrap()));
+    assert_eq!(
+        open_exits[0].limit_price,
+        Some(FixedDecimal::from_str_exact("7.75").unwrap())
+    );
+    assert_eq!(open_exits[0].time_in_force, TimeInForce::Day);
+    assert!(open_exits[0].client_order_id.ends_with("_v2"));
+}
+
+#[tokio::test]
+async fn scenario_6_corrupt_exit_plan_store_quarantines_cleanly_without_crash_or_blind_dump() {
+    let dir = tempdir().unwrap();
+    let corrupt_path = dir.path().join(PENDING_EXIT_PLANS_FILE_NAME);
+    std::fs::write(&corrupt_path, b"{ \"plans\": [ { \"broken").unwrap();
+
+    let broker = FaultInjectingBroker::new("alpaca", true, true);
+    broker
+        .seed_position("MSFT", AssetClass::UsEquity, 5, "410.00")
+        .await;
+
+    // Booting gateway MUST succeed (no crash-loop!), quarantine the corrupt file, emit a critical
+    // alert, and submit ZERO blind sell orders for MSFT!
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+    let _ = poll_plugin_once(&state, &plugin).await;
+
+    assert!(!corrupt_path.exists());
+    let quarantined_files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("pending_exit_plans.json.corrupt."))
+        .collect();
+    assert_eq!(quarantined_files.len(), 1);
+
+    let http = reqwest::Client::new();
+    let alerts_json: Value = http
+        .get(format!("{base}/v1/alerts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alerts = alerts_json["alerts"].as_array().unwrap();
+    assert!(
+        alerts.iter().any(|a| a["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[state_corrupt_quarantined]")),
+        "expected critical quarantine alert in /v1/alerts"
+    );
+
+    // Zero blind sell orders submitted for MSFT!
+    assert!(broker.exit_orders().await.is_empty());
+    assert_eq!(broker.list_positions().await.unwrap().len(), 1);
+}

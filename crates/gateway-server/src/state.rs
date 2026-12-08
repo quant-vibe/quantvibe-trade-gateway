@@ -1,6 +1,11 @@
 //! Shared runtime state, persistent User Trading Preferences, Stage B Pending Approval Queue,
 //! Trade Alert ledger & write-only encrypted alert destination dispatcher, and vault-to-plugin activation.
 
+use crate::exit_arming::{GatewayExitPlanStore, DEFAULT_EXIT_RETRY_BASE_MS};
+use crate::fill_watcher::{
+    FillCallbackRegistry, SeenFillStore, DEFAULT_CALLBACK_RETRY_ATTEMPTS,
+    DEFAULT_CALLBACK_RETRY_BASE_MS, DEFAULT_FILL_POLL_INTERVAL_SECS,
+};
 use crate::notify_hub::{
     dispatch_bark_alert, dispatch_trade_alert, BarkConfig, NotifyHubConfig,
     NotifyHubDeliveryReceipt,
@@ -91,6 +96,18 @@ pub struct GatewayServerConfig {
     pub notify_hub: Option<NotifyHubConfig>,
     /// Optional opt-in Bark push destination (`QUANT_BARK_URL`, matching main Bark config).
     pub bark: Option<BarkConfig>,
+    /// Programmatic fill callback URLs configured via `QUANT_GATEWAY_FILL_CALLBACK_URL`.
+    pub fill_callback_urls: Vec<String>,
+    /// Additional allowlisted internal hosts for plaintext `http://` fill callbacks.
+    pub callback_allowed_hosts: Vec<String>,
+    /// Bounded polling interval for the background fill watcher (default 10s).
+    pub fill_poll_interval: Duration,
+    /// Number of HTTP attempts for signed fill callback delivery (default 4).
+    pub callback_retry_attempts: usize,
+    /// Base delay for exponential-backoff fill callback retries (default 250ms).
+    pub callback_retry_base_delay: Duration,
+    /// Base delay for gateway-owned exit arming retries after transient broker 429/503/timeouts.
+    pub exit_retry_base_delay: Duration,
 }
 
 impl fmt::Debug for GatewayServerConfig {
@@ -124,6 +141,12 @@ impl GatewayServerConfig {
             enforce_market_hours: false,
             notify_hub: None,
             bark: None,
+            fill_callback_urls: Vec::new(),
+            callback_allowed_hosts: Vec::new(),
+            fill_poll_interval: Duration::from_secs(DEFAULT_FILL_POLL_INTERVAL_SECS),
+            callback_retry_attempts: DEFAULT_CALLBACK_RETRY_ATTEMPTS,
+            callback_retry_base_delay: Duration::from_millis(DEFAULT_CALLBACK_RETRY_BASE_MS),
+            exit_retry_base_delay: Duration::from_millis(DEFAULT_EXIT_RETRY_BASE_MS),
         }
     }
 }
@@ -152,6 +175,12 @@ pub struct GatewayState {
     pub alerts: RwLock<TradeAlertLedger>,
     alert_destinations: RwLock<BTreeMap<String, AlertDestinationRuntime>>,
     alert_http: reqwest::Client,
+    pub callback_http: reqwest::Client,
+    pub fill_callbacks: FillCallbackRegistry,
+    pub seen_fills: AsyncMutex<SeenFillStore>,
+    pub exit_plans: AsyncMutex<GatewayExitPlanStore>,
+    /// Serializes exit-arming mutations/broker calls per gateway (never acquires `order_gate_lock`).
+    pub exit_arming_lock: AsyncMutex<()>,
     pub idempotency: AsyncMutex<IdempotencyLedger>,
     pub orders_today: AsyncMutex<(NaiveDate, usize)>,
     pub daily_pnl: RwLock<FixedDecimal>,
@@ -219,7 +248,30 @@ impl GatewayState {
             .build()
             .map_err(|e| GatewayError::Unavailable(format!("alert HTTP client init failed: {e}")))?;
 
-        Ok(Arc::new(Self {
+        let callback_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(format!(
+                "quantvibe-trade-gateway/{}",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .build()
+            .map_err(|e| {
+                GatewayError::Unavailable(format!("callback HTTP client init failed: {e}"))
+            })?;
+
+        let (fill_callbacks, quarantined_callbacks) = FillCallbackRegistry::new_with_quarantine(
+            &config.vault_dir,
+            &config.fill_callback_urls,
+            config.callback_allowed_hosts.clone(),
+        )?;
+        let (seen_fills, quarantined_seen) = SeenFillStore::open_or_quarantine(&config.vault_dir);
+        let (exit_plans, quarantined_plans) =
+            GatewayExitPlanStore::open_or_quarantine(&config.vault_dir);
+
+        let default_plugin = registry.default_plugin_id();
+        let state = Arc::new(Self {
             config,
             registry,
             vault,
@@ -230,12 +282,40 @@ impl GatewayState {
             alerts: RwLock::new(TradeAlertLedger::default()),
             alert_destinations: RwLock::new(alert_destinations),
             alert_http,
+            callback_http,
+            fill_callbacks,
+            seen_fills: AsyncMutex::new(seen_fills),
+            exit_plans: AsyncMutex::new(exit_plans),
+            exit_arming_lock: AsyncMutex::new(()),
             idempotency: AsyncMutex::new(IdempotencyLedger::default()),
             orders_today: AsyncMutex::new((current_ny_date(), 0)),
             daily_pnl: RwLock::new(FixedDecimal::ZERO),
             seen_fill_ids: RwLock::new((false, HashSet::new())),
             order_gate_lock: AsyncMutex::new(()),
-        }))
+        });
+
+        for qpath in [quarantined_plans, quarantined_seen, quarantined_callbacks]
+            .into_iter()
+            .flatten()
+        {
+            state.emit_alert(
+                TradeAlertKind::BrokerUnavailable,
+                &default_plugin,
+                None,
+                None,
+                None,
+                None,
+                format!(
+                    "[state_corrupt_quarantined] corrupt gateway state file quarantined to {}; continuing cleanly from broker truth (no holdings sold)",
+                    qpath
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "corrupt.state".to_string())
+                ),
+            );
+        }
+
+        Ok(state)
     }
 
     fn persist_kill_switch(&self, ks: &KillSwitchState) -> Result<(), GatewayError> {

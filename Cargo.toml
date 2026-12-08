@@ -29,6 +29,7 @@ chrono = { version = "0.4", default-features = false, features = ["std", "serde"
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = { version = "2.2", default-features = false }
+futures-util = "0.3"
 getrandom = "0.2"
 hex = "0.4"
 hmac = "0.12"
@@ -43,6 +44,7 @@ subtle = "2"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "process", "sync"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

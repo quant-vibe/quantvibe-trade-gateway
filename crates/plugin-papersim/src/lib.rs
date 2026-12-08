@@ -141,6 +141,111 @@ impl PaperSimPlugin {
         st.mark_prices.insert(canon.clone(), pos.current_price);
         st.positions.insert(canon, pos);
     }
+
+    /// Seed a historical fill (for testing fill-watcher startup priming and deduplication).
+    pub async fn seed_historical_fill(&self, fill: Fill) {
+        let mut st = self.state.lock().await;
+        st.fills.push(fill);
+    }
+
+    /// Simulate filling a resting open order at `fill_price` (for testing delayed fills).
+    pub async fn trigger_fill_resting_order(
+        &self,
+        order_id: &str,
+        fill_price: FixedDecimal,
+    ) -> Result<Fill, GatewayError> {
+        let mut st = self.state.lock().await;
+        let now = st.clock_override.unwrap_or_else(Utc::now).to_rfc3339();
+        let (symbol, broker_symbol, asset_class, side, qty, client_order_id) = {
+            let ord = st.orders.get_mut(order_id).ok_or_else(|| {
+                GatewayError::NotFound(format!("order {order_id:?} not found"))
+            })?;
+            if ord.status.is_terminal() {
+                return Err(GatewayError::Conflict(format!(
+                    "order {order_id:?} is already terminal ({})",
+                    ord.raw_status
+                )));
+            }
+            let qty = ord.qty.unwrap_or(FixedDecimal::ONE);
+            ord.filled_qty = qty;
+            ord.filled_avg_price = Some(fill_price);
+            ord.status = OrderStatus::Filled;
+            ord.raw_status = "filled".to_string();
+            ord.filled_at_utc = Some(now.clone());
+            (
+                ord.symbol.clone(),
+                ord.broker_symbol.clone(),
+                ord.asset_class.clone(),
+                ord.side,
+                qty,
+                ord.client_order_id.clone(),
+            )
+        };
+        let is_opt = asset_class == AssetClass::UsOption;
+        let mult = if is_opt {
+            FixedDecimal::HUNDRED
+        } else {
+            FixedDecimal::ONE
+        };
+        let cash_delta = qty
+            .checked_mul(fill_price)
+            .and_then(|v| v.checked_mul(mult))
+            .unwrap_or(FixedDecimal::ZERO);
+        match side {
+            OrderSide::Buy => {
+                st.cash = st.cash.checked_sub(cash_delta).unwrap_or(st.cash);
+            }
+            OrderSide::Sell => {
+                st.cash = st.cash.checked_add(cash_delta).unwrap_or(st.cash);
+            }
+        }
+        let signed_delta = match side {
+            OrderSide::Buy => qty,
+            OrderSide::Sell => qty.checked_neg().unwrap_or(FixedDecimal::ZERO),
+        };
+        let prev_qty = st
+            .positions
+            .get(&symbol)
+            .map(|p| p.qty)
+            .unwrap_or(FixedDecimal::ZERO);
+        let new_qty = prev_qty.checked_add(signed_delta).unwrap_or(prev_qty);
+        if new_qty.is_zero() {
+            st.positions.remove(&symbol);
+        } else {
+            let mv = new_qty
+                .checked_mul(fill_price)
+                .and_then(|v| v.checked_mul(mult))
+                .unwrap_or(FixedDecimal::ZERO);
+            st.positions.insert(
+                symbol.clone(),
+                Position {
+                    symbol: symbol.clone(),
+                    broker_symbol: broker_symbol.clone(),
+                    asset_class,
+                    qty: new_qty,
+                    avg_entry_price: fill_price,
+                    current_price: fill_price,
+                    market_value: mv,
+                    unrealized_pl: FixedDecimal::ZERO,
+                    cost_basis: Some(mv),
+                },
+            );
+        }
+        let fill = Fill {
+            id: format!("fill-{}", Uuid::new_v4()),
+            order_id: order_id.to_string(),
+            client_order_id: Some(client_order_id),
+            plugin_id: self.plugin_id.clone(),
+            symbol,
+            broker_symbol,
+            side,
+            qty,
+            price: fill_price,
+            executed_at_utc: now,
+        };
+        st.fills.push(fill.clone());
+        Ok(fill)
+    }
 }
 
 #[async_trait]
@@ -471,6 +576,8 @@ impl BrokerPlugin for PaperSimPlugin {
             position_intent: request.position_intent,
             submitted_at_utc: Some(now.clone()),
             filled_at_utc: None,
+            parent_order_id: None,
+            legs: Vec::new(),
         };
 
         if fills_now {
@@ -639,7 +746,7 @@ impl BrokerPlugin for PaperSimPlugin {
         if let Some(tif) = request.time_in_force {
             replacement.time_in_force = tif;
         }
-        if let Some(lp) = request.limit_price {
+        if let Some(lp) = request.effective_limit_price() {
             replacement.limit_price = Some(lp);
         }
         if let Some(sp) = request.stop_price {

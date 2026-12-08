@@ -121,4 +121,12 @@ impl PluginRegistry {
         };
         guard.values().map(|p| p.metadata()).collect()
     }
+
+    /// Return handles to all registered broker plugins (for background fill watching).
+    pub fn list_plugins(&self) -> Vec<Arc<dyn BrokerPlugin>> {
+        let Ok(guard) = self.plugins.read() else {
+            return Vec::new();
+        };
+        guard.values().cloned().collect()
+    }
 }

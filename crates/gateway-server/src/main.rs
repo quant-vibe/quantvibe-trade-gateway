@@ -4,7 +4,9 @@ use clap::{Parser, Subcommand};
 use gateway_core::{ExecutionEnvironment, FixedDecimal, LiveSafetyLocks, SecretString};
 use gateway_plugin_sdk::{serve_stdio_protobuf_plugin, PluginManifest, PluginRegistry};
 use gateway_server::{
-    build_router, BarkConfig, GatewayConfigFile, GatewayServerConfig, GatewayState, NotifyHubConfig,
+    build_router, spawn_fill_watcher, BarkConfig, GatewayConfigFile, GatewayServerConfig,
+    GatewayState, NotifyHubConfig, DEFAULT_CALLBACK_RETRY_ATTEMPTS, DEFAULT_CALLBACK_RETRY_BASE_MS,
+    DEFAULT_EXIT_RETRY_BASE_MS, DEFAULT_FILL_POLL_INTERVAL_SECS,
 };
 use plugin_alpaca::{AlpacaPlugin, AlpacaPluginConfig};
 use plugin_papersim::PaperSimPlugin;
@@ -368,6 +370,37 @@ async fn main() {
                 );
             }
 
+            let fill_callback_urls: Vec<String> = non_empty_env("QUANT_GATEWAY_FILL_CALLBACK_URL")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let callback_allowed_hosts: Vec<String> =
+                non_empty_env("QUANT_GATEWAY_CALLBACK_ALLOWED_HOSTS")
+                    .map(|raw| {
+                        raw.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            let fill_poll_interval_secs = non_empty_env("QUANT_GATEWAY_FILL_POLL_INTERVAL_SECS")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&v| v >= 1)
+                .unwrap_or(DEFAULT_FILL_POLL_INTERVAL_SECS);
+            if !fill_callback_urls.is_empty() {
+                info!(
+                    count = fill_callback_urls.len(),
+                    poll_interval_secs = fill_poll_interval_secs,
+                    "Programmatic signed order-fill callbacks enabled"
+                );
+            }
+
             let server_cfg = GatewayServerConfig {
                 bind_addr: bind_addr.to_string(),
                 environment: env,
@@ -383,6 +416,16 @@ async fn main() {
                 enforce_market_hours,
                 notify_hub,
                 bark,
+                fill_callback_urls,
+                callback_allowed_hosts,
+                fill_poll_interval: std::time::Duration::from_secs(fill_poll_interval_secs),
+                callback_retry_attempts: DEFAULT_CALLBACK_RETRY_ATTEMPTS,
+                callback_retry_base_delay: std::time::Duration::from_millis(
+                    DEFAULT_CALLBACK_RETRY_BASE_MS,
+                ),
+                exit_retry_base_delay: std::time::Duration::from_millis(
+                    DEFAULT_EXIT_RETRY_BASE_MS,
+                ),
             };
 
             let state = match GatewayState::new(server_cfg, registry) {
@@ -403,6 +446,8 @@ async fn main() {
                     warn!("Skipping vault profile {:?}: {e}", status.profile_id);
                 }
             }
+
+            let _fill_watcher = spawn_fill_watcher(state.clone());
 
             let app = build_router(state);
             let listener = match TcpListener::bind(bind_addr).await {

@@ -61,6 +61,12 @@ For managed or private cluster hosting (e.g., running your live trading account 
   - **Layer 2 — Broker Plugin Layer (`BrokerPlugin`):** Additive broker-specific validation & wire customization (`format_symbol`, `validate_broker_order`, `customize_wire_order`) plus an **anti-weakening guard** proving no plugin can ever mutate validated risk parameters.
 - **Stage B Operator Approval Queue:**
   - Opening orders matching `require_approval` or `notional >= approval_threshold_usd` are held in the gateway (`202 Accepted`) without touching the broker until explicitly approved (`POST /v1/approvals/{id}/approve`, which re-verifies ALL hard Layer 1 + Layer 2 rules against live broker state!) or rejected (`POST /v1/approvals/{id}/reject`).
+- **Gateway-Owned Write-Ahead Exit Arming & Signed Order-Fill Callbacks:**
+  - Watches broker fills across ALL plugins via real-time **Alpaca WebSocket `trade_updates`** streaming plus a bounded fallback poller (`QUANT_GATEWAY_FILL_POLL_INTERVAL_SECS=10`) covering Robinhood, PaperSim, and external Protobuf plugins.
+  - For simple opening orders carrying AI exit targets (options, non-bracket brokers, or extended-hours entries), persists `GatewayPendingExitPlan` write-ahead (`pending_exit_plans.json`, `0600` atomic) *before* broker submission, strips broker-unsupported bracket fields on the wire, and immediately arms/upsizes resting `SELL` / `SELL_TO_CLOSE` exit orders directly at the broker upon fill or partial fill (clamped `<= live position_qty`, idempotent across timeouts/restarts, with bounded retry on 429/503 and next-open re-arming for expired multi-day option `DAY` limits).
+  - Quarantines corrupted operational state files (`*.corrupt.<timestamp>`) cleanly with a high-severity alert without crash-looping or blindly liquidating holdings.
+  - Deduplicates fills durably (`seen_fill_ids.json`, `0600` atomic) with safe startup priming and dispatches HMAC-SHA256 signed `OrderFillCallbackEvent` webhooks (including `armed_exit_order_ids`, `X-Gateway-Timestamp`, and `X-Gateway-Signature: sha256=<hex>`) with bounded exponential-backoff retry and SSRF/IMDS/redirect protection (`Policy::none()`).
+  - Supports static config (`QUANT_GATEWAY_FILL_CALLBACK_URL`) and authenticated runtime registration (`POST /v1/callbacks/register`).
 - **Gateway-Enforced Trade Alerts & Personal Push / Webhook / NotifyHub Dispatch:**
   - Automatically records secret-redacted alerts (`GET /v1/alerts`) on `order_submitted`, `order_filled`, `order_rejected_by_policy`, `order_pending_approval`, `kill_switch_tripped`, `daily_loss_limit_hit`, and `broker_unavailable`.
   - Register SSRF-validated HTTPS JSON webhooks or **NotifyHub Binary Protobuf** destinations via write-only `POST /v1/alerts/destinations` (`GET /v1/alerts/destinations/status` exposes metadata only — zero webhook URL/token reveal!).
@@ -92,8 +98,11 @@ For managed or private cluster hosting (e.g., running your live trading account 
 | `GET /v1/fills` | Protobuf / JSON | Execution fills (`?plugin=&symbol=&limit=`) |
 | `GET /v1/assets/{symbol}` | Protobuf / JSON | Asset lookup (accepts both `BRK-B` and `BRK.B`) |
 | `POST /v1/orders` | Protobuf / JSON | Two-layer policy-gated idempotent order submission (`201` submitted / `202` pending approval / `422` rejected) |
-| `PATCH /v1/orders/{id}` | Protobuf / JSON | Replace/modify an open order |
+| `PATCH /v1/orders/{id}` | Protobuf / JSON | Replace/modify an open order (`limit_price`, `stop_price`, `stop_limit_price`, `qty`, including nested bracket/OCO exit legs) |
 | `DELETE /v1/orders/{id}` | Protobuf / JSON | Cancel an open order |
+| `POST /v1/callbacks/register` | JSON (authenticated) | Register an SSRF-validated programmatic order-fill callback URL (HMAC-SHA256 signed with `TRADE_GATEWAY_AUTH_TOKEN`) |
+| `GET /v1/callbacks/status` | JSON | Metadata-only fill callback registration & delivery status |
+| `GET /v1/exit-plans` | JSON | Read-only status of gateway-owned write-ahead exit arming plans |
 | `POST /v1/kill-switch` | Protobuf / JSON | Arm or disarm emergency trading halt (emits `kill_switch_tripped` alert) |
 | `GET` / `PUT /v1/preferences` | Protobuf / JSON | View & update persistent User Trading Preferences |
 | `GET /v1/approvals` | Protobuf / JSON | List Stage B pending/resolved operator approval queue |

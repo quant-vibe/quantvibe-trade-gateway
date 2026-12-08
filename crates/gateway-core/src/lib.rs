@@ -59,9 +59,9 @@ pub use symbol::{
 };
 pub use types::{
     mask_account_label, Account, Asset, AssetClass, ExecutionEnvironment, Fill, FillFilter,
-    HealthStatus, LiveQuote, MarketClock, Order, OrderClass, OrderFilter, OrderRequest, OrderSide,
-    OrderStatus, OrderType, PluginCapabilities, Position, PositionIntent, ReplaceOrderRequest,
-    StopLossSpec, TakeProfitSpec, TimeInForce,
+    HealthStatus, LiveQuote, MarketClock, Order, OrderClass, OrderFillCallbackEvent, OrderFilter,
+    OrderRequest, OrderSide, OrderStatus, OrderType, PluginCapabilities, Position, PositionIntent,
+    ReplaceOrderRequest, StopLossSpec, TakeProfitSpec, TimeInForce,
 };
 #[cfg(feature = "native")]
 pub use vault::WriteOnlyCredentialVault;

@@ -191,6 +191,8 @@ impl BrokerPlugin for SpyBrokerPlugin {
             position_intent: request.position_intent,
             submitted_at_utc: None,
             filled_at_utc: None,
+            parent_order_id: None,
+            legs: Vec::new(),
         })
     }
 

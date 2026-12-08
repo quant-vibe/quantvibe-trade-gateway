@@ -3,6 +3,12 @@
 //! Approval Queue, secret-redacted Trade Alerts, k3s `/healthz` + `/readyz` probes, CSRF write
 //! fence, and active DLP error scrubbing.
 
+use crate::exit_arming::{
+    arm_exit_on_fill_event, GatewayExitPlanStatus, GatewayPendingExitPlan,
+};
+use crate::fill_watcher::{
+    build_callback_event_from_instant_order, emit_fill_alert_and_dispatch, find_order_recursive,
+};
 use crate::state::GatewayState;
 use crate::ui::{APP_CSS, APP_JS, INDEX_HTML};
 use axum::body::Bytes;
@@ -475,8 +481,21 @@ async fn submit_order_checked_locked(
     let orders_today = state.current_orders_today().await;
     let daily_pnl = state.effective_daily_pnl(&account);
 
+    let mut effective_policy = state.current_risk_policy();
+    // On broker plugins that do not support native atomic brackets (e.g. Robinhood), permit
+    // opening simple orders when either gateway-managed exit targets are attached OR programmatic
+    // fill callbacks are registered so exits are armed automatically upon fill.
+    if effective_policy.require_bracket_on_entry
+        && !plugin_meta.capabilities.supports_bracket_orders
+        && (req.take_profit.is_some()
+            || req.stop_loss.is_some()
+            || state.fill_callbacks.has_callbacks())
+    {
+        effective_policy.require_bracket_on_entry = false;
+    }
+
     let policy_ctx = PolicyContext {
-        config: state.current_risk_policy(),
+        config: effective_policy,
         live_locks: state.config.live_locks,
         plugin_environment: plugin_meta.environment,
         kill_switch: state.current_kill_switch(),
@@ -489,7 +508,80 @@ async fn submit_order_checked_locked(
         market_clock,
     };
 
-    let outcome = if operator_approved {
+    // Determine whether this is a simple opening order carrying a gateway-managed exit plan
+    // (options, non-bracket brokers, or simple entries with AI target/stop prices).
+    let needs_gateway_exit_plan = req.order_class == gateway_core::OrderClass::Simple
+        && req.side == gateway_core::OrderSide::Buy
+        && !matches!(
+            req.position_intent,
+            Some(gateway_core::PositionIntent::BuyToClose | gateway_core::PositionIntent::SellToClose)
+        )
+        && (req.take_profit.is_some() || req.stop_loss.is_some());
+
+    let mut write_ahead_plan: Option<GatewayPendingExitPlan> = None;
+
+    let outcome = if needs_gateway_exit_plan {
+        // LAYER 1: Validate full request INCLUDING exit target/stop geometry BEFORE stripping legs.
+        let decision = evaluate_pre_trade_policy(req, &policy_ctx);
+        if !decision.allowed {
+            Ok(PipelineOutcome::RejectedByCommonPolicy(decision))
+        } else {
+            // Strip broker-unsupported bracket fields on the simple wire request so Alpaca options,
+            // Robinhood, and non-bracket brokers accept `order_class=simple` cleanly.
+            let mut wire_req = req.clone();
+            wire_req.take_profit = None;
+            wire_req.stop_loss = None;
+
+            let broker_validated = plugin.validate_broker_order(
+                &wire_req,
+                &policy_ctx.account,
+                policy_ctx.asset.as_ref(),
+            )?;
+            enforce_no_policy_weakening(&wire_req, &broker_validated)?;
+
+            if decision.requires_approval && !operator_approved {
+                Ok(PipelineOutcome::PendingApproval(decision))
+            } else {
+                let customized = plugin.customize_wire_order(&broker_validated)?;
+                enforce_no_policy_weakening(&wire_req, &customized)?;
+
+                // WRITE-AHEAD PERSISTENCE: durably persist the exit plan BEFORE submitting the
+                // entry order to the broker so container crashes mid-flight still recover & arm!
+                if let Some(plan) = GatewayPendingExitPlan::new_write_ahead(&plugin_meta.id, req) {
+                    state.exit_plans.lock().await.upsert(plan.clone())?;
+                    write_ahead_plan = Some(plan);
+                }
+
+                match plugin.submit_order(&customized).await {
+                    Ok(order) => Ok(PipelineOutcome::Submitted {
+                        decision,
+                        customized_request: Box::new(customized),
+                        order: Box::new(order),
+                    }),
+                    Err(e) => {
+                        // On definitive non-retryable broker rejection, cancel write-ahead plan.
+                        // On ambiguous timeout/5xx (`Unavailable`), keep plan in `Submitting` so
+                        // background reconciliation checks `get_order_by_client_id`!
+                        if matches!(
+                            e,
+                            GatewayError::PolicyRejected(_)
+                                | GatewayError::Validation(_)
+                                | GatewayError::Auth(_)
+                                | GatewayError::LiveExecutionLocked(_)
+                                | GatewayError::OrderRejected { .. }
+                        ) {
+                            if let Some(mut plan) = write_ahead_plan.take() {
+                                plan.status = GatewayExitPlanStatus::Canceled;
+                                plan.last_error = Some(state.scrub_error_text(&e.to_string()));
+                                let _ = state.exit_plans.lock().await.upsert(plan);
+                            }
+                        }
+                        Err(e)
+                    }
+                }
+            }
+        }
+    } else if operator_approved {
         execute_approved_order_pipeline(plugin.as_ref(), req, &policy_ctx).await
     } else {
         execute_two_layer_order_pipeline(plugin.as_ref(), req, &policy_ctx).await
@@ -546,26 +638,54 @@ async fn submit_order_checked_locked(
                 &req.client_order_id,
                 order.clone(),
             );
-            let kind = if order.status == OrderStatus::Filled {
-                TradeAlertKind::OrderFilled
+            {
+                let mut seen = state.seen_fills.lock().await;
+                seen.track_order_id(&order.id);
+            }
+            if let Some(mut plan) = write_ahead_plan.take() {
+                plan.entry_order_id = Some(order.id.clone());
+                if order.filled_qty.is_positive() {
+                    plan.filled_qty = order.filled_qty;
+                }
+                plan.status = GatewayExitPlanStatus::AwaitingFill;
+                let _ = state.exit_plans.lock().await.upsert(plan);
+            }
+            if order.status == OrderStatus::Filled || order.filled_qty.is_positive() {
+                let recent_fills = plugin
+                    .list_fills(&FillFilter {
+                        symbol: Some(order.symbol.clone()),
+                        limit: Some(10),
+                    })
+                    .await
+                    .unwrap_or_default();
+                let mut event =
+                    build_callback_event_from_instant_order(&plugin_meta.id, &order, &recent_fills);
+                // Primary gateway-owned exit arming runs immediately upon instant fill!
+                arm_exit_on_fill_event(state, &plugin, &mut event).await;
+                let is_new = {
+                    let mut seen = state.seen_fills.lock().await;
+                    seen.record_if_new(&event.fill_id)
+                };
+                if is_new {
+                    emit_fill_alert_and_dispatch(state, &event).await;
+                }
             } else {
-                TradeAlertKind::OrderSubmitted
-            };
-            state.emit_alert(
-                kind,
-                &plugin_meta.id,
-                Some(order.symbol.clone()),
-                Some(order.client_order_id.clone()),
-                Some(order.id.clone()),
-                decision.estimated_notional,
-                format!(
-                    "{} {} {} status={}",
-                    order.side.as_str(),
-                    order.symbol,
-                    order.qty.map(|q| q.to_string()).unwrap_or_default(),
-                    order.raw_status
-                ),
-            );
+                state.emit_alert(
+                    TradeAlertKind::OrderSubmitted,
+                    &plugin_meta.id,
+                    Some(order.symbol.clone()),
+                    Some(order.client_order_id.clone()),
+                    Some(order.id.clone()),
+                    decision.estimated_notional,
+                    format!(
+                        "{} {} {} status={}",
+                        order.side.as_str(),
+                        order.symbol,
+                        order.qty.map(|q| q.to_string()).unwrap_or_default(),
+                        order.raw_status
+                    ),
+                );
+            }
             Ok(CheckedOrderSubmission::Submitted(order))
         }
         Err(e) => {
@@ -638,9 +758,8 @@ async fn replace_order_checked(
                 symbols: Vec::new(),
             })
             .await?;
-        open_orders
-            .into_iter()
-            .find(|o| o.id == clean_id)
+        find_order_recursive(&open_orders, clean_id)
+            .cloned()
             .ok_or_else(|| {
                 GatewayError::NotFound(format!(
                     "order {clean_id:?} not found on plugin {:?}",
@@ -791,6 +910,11 @@ async fn replace_order_checked(
     // LAYER 3: Broker replacement execution
     match plugin.replace_order(clean_id, req).await {
         Ok(order) => {
+            let _ = state
+                .exit_plans
+                .lock()
+                .await
+                .on_exit_order_replaced(clean_id, &order);
             state.emit_alert(
                 TradeAlertKind::OrderSubmitted,
                 &plugin_meta.id,
@@ -1462,6 +1586,11 @@ async fn cancel_order(
     };
     match plugin.cancel_order(&id).await {
         Ok(()) => {
+            let _ = state
+                .exit_plans
+                .lock()
+                .await
+                .on_exit_order_explicitly_canceled(&id);
             let proto = ProtoCancelOrderResponse {
                 canceled: true,
                 order_id: id.clone(),
@@ -1898,6 +2027,66 @@ async fn credentials_status(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct RegisterFillCallbackRequest {
+    callback_url: String,
+}
+
+/// Register a signed programmatic fill callback URL (`POST /v1/callbacks/register`).
+///
+/// Requires `TRADE_GATEWAY_AUTH_TOKEN` to be configured and authenticated via bearer middleware.
+async fn register_fill_callback(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterFillCallbackRequest>,
+) -> Response {
+    let has_token = state
+        .config
+        .auth_token
+        .as_ref()
+        .is_some_and(|t| !t.expose_secret().trim().is_empty());
+    if !has_token {
+        return error_response(
+            &state,
+            &headers,
+            GatewayError::Auth(
+                "callback registration requires TRADE_GATEWAY_AUTH_TOKEN to be configured for HMAC signing"
+                    .to_string(),
+            ),
+        );
+    }
+    match state.fill_callbacks.register(&req.callback_url) {
+        Ok(validated_url) => {
+            let mut resp = (
+                StatusCode::OK,
+                Json(json!({
+                    "registered": true,
+                    "callback_url": validated_url,
+                })),
+            )
+                .into_response();
+            apply_security_headers(&mut resp, false);
+            resp
+        }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+/// Metadata-only fill callback registration & dispatch status (`GET /v1/callbacks/status`).
+async fn fill_callbacks_status(State(state): State<Arc<GatewayState>>) -> Response {
+    let mut resp = (StatusCode::OK, Json(state.fill_callbacks.status())).into_response();
+    apply_security_headers(&mut resp, false);
+    resp
+}
+
+/// Read-only inspection of gateway-owned write-ahead exit arming plans (`GET /v1/exit-plans`).
+async fn list_exit_plans(State(state): State<Arc<GatewayState>>) -> Response {
+    let plans = state.exit_plans.lock().await.list_all();
+    let mut resp = (StatusCode::OK, Json(json!({ "plans": plans }))).into_response();
+    apply_security_headers(&mut resp, false);
+    resp
+}
+
 /// Build the complete Axum router with binary Protobuf `/rpc`, negotiated `/v1/*` endpoints,
 /// User Trading Preferences, Stage B Approval Queue, Trade Alerts, k3s `/healthz` + `/readyz`,
 /// write-only credential vault, embedded zero-leak UI, and security middleware.
@@ -1940,6 +2129,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/v1/alerts/test", post(send_test_alert))
         .route("/v1/alerts/destinations", post(save_alert_destination))
         .route("/v1/alerts/destinations/status", get(alert_destinations_status))
+        // Programmatic HMAC-signed order-fill callback registration & status
+        .route("/v1/callbacks/register", post(register_fill_callback))
+        .route("/v1/callbacks/status", get(fill_callbacks_status))
+        .route("/v1/exit-plans", get(list_exit_plans))
         // STRICT write-only broker credential vault API (ZERO GET secret!)
         .route("/v1/credentials", post(save_credentials))
         .route("/v1/credentials/status", get(credentials_status))
