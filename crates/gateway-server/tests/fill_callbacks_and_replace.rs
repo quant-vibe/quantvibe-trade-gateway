@@ -458,7 +458,7 @@ async fn alpaca_websocket_trade_updates_dispatches_signed_fill_callback_with_chi
 
     let creds = AlpacaCredentials::new(
         ExecutionEnvironment::Paper,
-        "PKWSFILLTEST12345678",
+        "PK_TEST_WS_FILL_01",
         "secret_ws_fill_test_123",
     )
     .unwrap();
@@ -764,7 +764,7 @@ async fn replace_order_supports_resting_exit_limit_stop_stop_limit_and_nested_ch
     let dir_alp = tempdir().unwrap();
     let creds = AlpacaCredentials::new(
         ExecutionEnvironment::Paper,
-        "PKCHILDLEGTEST123456",
+        "PK_TEST_CHILD_LEG_01",
         "secret_child_leg_test_123",
     )
     .unwrap();

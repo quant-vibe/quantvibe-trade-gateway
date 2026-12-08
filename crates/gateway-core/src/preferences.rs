@@ -7,6 +7,7 @@ use crate::decimal::FixedDecimal;
 use crate::error::GatewayError;
 use crate::policy::RiskPolicyConfig;
 use crate::types::{ExecutionEnvironment, OrderRequest};
+use crate::wash_sale::WashSalePolicy;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "native")]
 use std::fs;
@@ -60,6 +61,9 @@ pub struct UserTradingPreferences {
     /// on opening US equity entries so positions self-exit even if the AI agent crashes.
     #[serde(default = "default_true")]
     pub require_bracket_on_entry: bool,
+    /// Configurable IRS 30-day wash-sale realized-loss protection (`block` default | `warn` | `off`).
+    #[serde(default)]
+    pub wash_sale_policy: WashSalePolicy,
     #[serde(default)]
     pub updated_at_utc: String,
 }
@@ -91,6 +95,7 @@ impl Default for UserTradingPreferences {
             require_approval: false,
             approval_threshold_usd: None,
             require_bracket_on_entry: true,
+            wash_sale_policy: WashSalePolicy::Block,
             updated_at_utc: String::new(),
         }
     }
@@ -150,6 +155,7 @@ impl UserTradingPreferences {
             require_approval: self.require_approval,
             approval_threshold_usd: self.approval_threshold_usd,
             require_bracket_on_entry: self.require_bracket_on_entry,
+            wash_sale_policy: self.wash_sale_policy,
         }
     }
 
@@ -171,6 +177,7 @@ impl UserTradingPreferences {
             require_approval: cfg.require_approval,
             approval_threshold_usd: cfg.approval_threshold_usd,
             require_bracket_on_entry: cfg.require_bracket_on_entry,
+            wash_sale_policy: cfg.wash_sale_policy,
             updated_at_utc: String::new(),
         }
     }

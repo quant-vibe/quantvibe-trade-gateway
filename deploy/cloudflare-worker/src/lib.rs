@@ -224,6 +224,9 @@ pub fn plan_edge_protobuf_rpc(
                 orders_submitted_today: ctx.orders_submitted_today,
                 reference_price: order_req.reference_price,
                 market_clock: ctx.market_clock.clone(),
+                open_orders: Vec::new(),
+                exclude_order_id: None,
+                wash_sale_cooldowns: Vec::new(),
             };
             let decision = evaluate_pre_trade_policy(&order_req, &policy_ctx);
             if !decision.allowed {

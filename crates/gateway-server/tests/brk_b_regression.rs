@@ -474,6 +474,9 @@ fn brk_b_covered_call_encumbrance_works_with_occ_compact_and_dotted_roots() {
         orders_submitted_today: 0,
         reference_price: None,
         market_clock: None,
+        open_orders: Vec::new(),
+        exclude_order_id: None,
+        wash_sale_cooldowns: Vec::new(),
     };
 
     // Writing 1 covered call on BRKB (compact OCC) against 100 BRK.B shares -> ALLOWED!

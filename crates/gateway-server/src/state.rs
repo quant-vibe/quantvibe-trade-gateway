@@ -1,7 +1,9 @@
 //! Shared runtime state, persistent User Trading Preferences, Stage B Pending Approval Queue,
 //! Trade Alert ledger & write-only encrypted alert destination dispatcher, and vault-to-plugin activation.
 
-use crate::exit_arming::{GatewayExitPlanStore, DEFAULT_EXIT_RETRY_BASE_MS};
+use crate::exit_arming::{
+    quarantine_corrupt_file, GatewayExitPlanStore, DEFAULT_EXIT_RETRY_BASE_MS,
+};
 use crate::fill_watcher::{
     FillCallbackRegistry, SeenFillStore, DEFAULT_CALLBACK_RETRY_ATTEMPTS,
     DEFAULT_CALLBACK_RETRY_BASE_MS, DEFAULT_FILL_POLL_INTERVAL_SECS,
@@ -20,7 +22,8 @@ use gateway_core::{
     FixedDecimal, GatewayError, IdempotencyLedger, KillSwitchState, LiveSafetyLocks, OrderRequest,
     PendingApprovalOrder, RiskPolicyConfig, SaveAlertDestinationRequest, SaveCredentialsRequest,
     SecretString, TradeAlert, TradeAlertKind, TradeAlertLedger, UserTradingPreferences,
-    WriteOnlyCredentialVault,
+    WashSaleCooldown, WashSaleLossEvent, WriteOnlyCredentialVault,
+    extract_realized_loss_events_from_fills, reconstruct_wash_sale_cooldowns,
 };
 use gateway_plugin_sdk::{PluginManifest, PluginRegistry};
 use plugin_alpaca::{AlpacaCredentials, AlpacaPlugin, AlpacaPluginConfig};
@@ -40,7 +43,104 @@ const PREFERENCES_FILE_NAME: &str = "preferences.json";
 const KILL_SWITCH_FILE_NAME: &str = "kill_switch.json";
 const PENDING_APPROVALS_FILE_NAME: &str = "pending_approvals.json";
 const ALERT_DESTINATIONS_FILE_NAME: &str = "alert_destinations.json";
+const WASH_SALE_LOSSES_FILE_NAME: &str = "wash_sale_losses.json";
+const MAX_PERSISTED_WASH_SALE_LOSSES: usize = 2_000;
 pub const ALERT_VAULT_PLUGIN_ID: &str = "alert_destination";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedWashSaleLosses {
+    losses: Vec<WashSaleLossEvent>,
+}
+
+/// Durable `0600` atomic store for trailing realized-loss events used by the IRS 30-day
+/// wash-sale guard. Survives restarts; if corrupted or wiped, quarantines cleanly and
+/// re-hydrates directly from broker `list_fills`.
+#[derive(Debug)]
+pub struct WashSaleLossStore {
+    path: PathBuf,
+    losses: Vec<WashSaleLossEvent>,
+}
+
+impl WashSaleLossStore {
+    pub fn open_or_quarantine(vault_dir: &Path) -> (Self, Option<PathBuf>) {
+        let path = vault_dir.join(WASH_SALE_LOSSES_FILE_NAME);
+        let mut losses = Vec::new();
+        let mut quarantined = None;
+        match read_non_symlink_file(&path, "wash-sale loss ledger") {
+            Ok(Some(raw)) => match serde_json::from_str::<PersistedWashSaleLosses>(&raw) {
+                Ok(parsed) => {
+                    losses = parsed.losses;
+                }
+                Err(_) => {
+                    quarantined = quarantine_corrupt_file(&path);
+                }
+            },
+            Ok(None) => {}
+            Err(_) => {
+                quarantined = quarantine_corrupt_file(&path);
+            }
+        }
+        (Self { path, losses }, quarantined)
+    }
+
+    pub fn merge_and_prune(&mut self, incoming: &[WashSaleLossEvent], now: chrono::DateTime<Utc>) {
+        let mut changed = false;
+        let mut seen: HashSet<(String, String, String)> = self
+            .losses
+            .iter()
+            .map(|e| {
+                (
+                    e.fill_id.clone(),
+                    e.symbol.clone(),
+                    e.loss_executed_at_utc.clone(),
+                )
+            })
+            .collect();
+        for ev in incoming {
+            if !ev.realized_pnl.is_negative() {
+                continue;
+            }
+            let key = (
+                ev.fill_id.clone(),
+                ev.symbol.clone(),
+                ev.loss_executed_at_utc.clone(),
+            );
+            if seen.insert(key) {
+                self.losses.push(ev.clone());
+                changed = true;
+            }
+        }
+        let cutoff = now - chrono::Duration::days(35);
+        let before_len = self.losses.len();
+        self.losses.retain(|ev| {
+            chrono::DateTime::parse_from_rfc3339(ev.loss_executed_at_utc.trim())
+                .map(|dt| dt.with_timezone(&Utc) >= cutoff)
+                .unwrap_or(false)
+        });
+        if self.losses.len() != before_len {
+            changed = true;
+        }
+        if self.losses.len() > MAX_PERSISTED_WASH_SALE_LOSSES {
+            self.losses
+                .sort_by(|a, b| a.loss_executed_at_utc.cmp(&b.loss_executed_at_utc));
+            let drop_n = self.losses.len() - MAX_PERSISTED_WASH_SALE_LOSSES;
+            self.losses.drain(0..drop_n);
+            changed = true;
+        }
+        if changed {
+            let payload = PersistedWashSaleLosses {
+                losses: self.losses.clone(),
+            };
+            if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+                let _ = atomic_write_0600_file(&self.path, &bytes);
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<WashSaleLossEvent> {
+        self.losses.clone()
+    }
+}
 
 fn current_ny_date() -> NaiveDate {
     Utc::now().with_timezone(&New_York).date_naive()
@@ -179,6 +279,7 @@ pub struct GatewayState {
     pub fill_callbacks: FillCallbackRegistry,
     pub seen_fills: AsyncMutex<SeenFillStore>,
     pub exit_plans: AsyncMutex<GatewayExitPlanStore>,
+    pub wash_sale_losses: AsyncMutex<WashSaleLossStore>,
     /// Serializes exit-arming mutations/broker calls per gateway (never acquires `order_gate_lock`).
     pub exit_arming_lock: AsyncMutex<()>,
     pub idempotency: AsyncMutex<IdempotencyLedger>,
@@ -203,38 +304,94 @@ impl GatewayState {
             config.vault_previous_keys.clone(),
         )?;
 
+        let mut quarantined_files: Vec<PathBuf> = Vec::new();
+
         let prefs_path = config.vault_dir.join(PREFERENCES_FILE_NAME);
-        let prefs = match UserTradingPreferences::load_file(&prefs_path)? {
-            Some(loaded) => loaded,
-            None => UserTradingPreferences::from_risk_policy(&config.risk_policy),
+        let prefs = match UserTradingPreferences::load_file(&prefs_path) {
+            Ok(Some(loaded)) => loaded,
+            Ok(None) => UserTradingPreferences::from_risk_policy(&config.risk_policy),
+            Err(GatewayError::Vault(msg)) if msg.contains("symlink") => {
+                return Err(GatewayError::Vault(msg));
+            }
+            Err(_) => {
+                if let Some(q) = quarantine_corrupt_file(&prefs_path) {
+                    quarantined_files.push(q);
+                }
+                UserTradingPreferences::from_risk_policy(&config.risk_policy)
+            }
         };
         let risk = prefs.to_risk_policy(config.environment);
 
         let kill_switch_path = config.vault_dir.join(KILL_SWITCH_FILE_NAME);
         let kill_switch: KillSwitchState =
-            match read_non_symlink_file(&kill_switch_path, "kill switch state file")? {
-                Some(raw) => serde_json::from_str(&raw).map_err(|_| {
-                    GatewayError::Vault("corrupt persisted kill_switch.json".to_string())
-                })?,
-                None => KillSwitchState::default(),
+            match read_non_symlink_file(&kill_switch_path, "kill switch state file") {
+                Ok(Some(raw)) => match serde_json::from_str(&raw) {
+                    Ok(ks) => ks,
+                    Err(_) => {
+                        if let Some(q) = quarantine_corrupt_file(&kill_switch_path) {
+                            quarantined_files.push(q);
+                        }
+                        KillSwitchState::default()
+                    }
+                },
+                Ok(None) => KillSwitchState::default(),
+                Err(GatewayError::Vault(msg)) if msg.contains("symlink") => {
+                    return Err(GatewayError::Vault(msg));
+                }
+                Err(_) => {
+                    if let Some(q) = quarantine_corrupt_file(&kill_switch_path) {
+                        quarantined_files.push(q);
+                    }
+                    KillSwitchState::default()
+                }
             };
 
         let approvals_path = config.vault_dir.join(PENDING_APPROVALS_FILE_NAME);
         let pending_approvals: BTreeMap<String, PendingApprovalOrder> =
-            match read_non_symlink_file(&approvals_path, "pending approvals file")? {
-                Some(raw) => serde_json::from_str(&raw).map_err(|_| {
-                    GatewayError::Vault("corrupt persisted pending_approvals.json".to_string())
-                })?,
-                None => BTreeMap::new(),
+            match read_non_symlink_file(&approvals_path, "pending approvals file") {
+                Ok(Some(raw)) => match serde_json::from_str(&raw) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        if let Some(q) = quarantine_corrupt_file(&approvals_path) {
+                            quarantined_files.push(q);
+                        }
+                        BTreeMap::new()
+                    }
+                },
+                Ok(None) => BTreeMap::new(),
+                Err(GatewayError::Vault(msg)) if msg.contains("symlink") => {
+                    return Err(GatewayError::Vault(msg));
+                }
+                Err(_) => {
+                    if let Some(q) = quarantine_corrupt_file(&approvals_path) {
+                        quarantined_files.push(q);
+                    }
+                    BTreeMap::new()
+                }
             };
 
         let alert_dests_path = config.vault_dir.join(ALERT_DESTINATIONS_FILE_NAME);
         let alert_destinations: BTreeMap<String, AlertDestinationRuntime> =
-            match read_non_symlink_file(&alert_dests_path, "alert destinations metadata file")? {
-                Some(raw) => serde_json::from_str(&raw).map_err(|_| {
-                    GatewayError::Vault("corrupt persisted alert_destinations.json".to_string())
-                })?,
-                None => BTreeMap::new(),
+            match read_non_symlink_file(&alert_dests_path, "alert destinations metadata file") {
+                Ok(Some(raw)) => match serde_json::from_str(&raw) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        if let Some(q) = quarantine_corrupt_file(&alert_dests_path) {
+                            quarantined_files.push(q);
+                        }
+                        BTreeMap::new()
+                    }
+                },
+                Ok(None) => BTreeMap::new(),
+                Err(GatewayError::Vault(msg)) if msg.contains("symlink") => {
+                    return Err(GatewayError::Vault(msg));
+                }
+                Err(_) => {
+                    if let Some(q) = quarantine_corrupt_file(&alert_dests_path) {
+                        quarantined_files.push(q);
+                    }
+                    BTreeMap::new()
+                }
             };
 
         let alert_http = reqwest::Client::builder()
@@ -269,6 +426,19 @@ impl GatewayState {
         let (seen_fills, quarantined_seen) = SeenFillStore::open_or_quarantine(&config.vault_dir);
         let (exit_plans, quarantined_plans) =
             GatewayExitPlanStore::open_or_quarantine(&config.vault_dir);
+        let (wash_sale_losses, quarantined_wash) =
+            WashSaleLossStore::open_or_quarantine(&config.vault_dir);
+        for q in [
+            quarantined_plans,
+            quarantined_seen,
+            quarantined_callbacks,
+            quarantined_wash,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            quarantined_files.push(q);
+        }
 
         let default_plugin = registry.default_plugin_id();
         let state = Arc::new(Self {
@@ -286,6 +456,7 @@ impl GatewayState {
             fill_callbacks,
             seen_fills: AsyncMutex::new(seen_fills),
             exit_plans: AsyncMutex::new(exit_plans),
+            wash_sale_losses: AsyncMutex::new(wash_sale_losses),
             exit_arming_lock: AsyncMutex::new(()),
             idempotency: AsyncMutex::new(IdempotencyLedger::default()),
             orders_today: AsyncMutex::new((current_ny_date(), 0)),
@@ -294,10 +465,7 @@ impl GatewayState {
             order_gate_lock: AsyncMutex::new(()),
         });
 
-        for qpath in [quarantined_plans, quarantined_seen, quarantined_callbacks]
-            .into_iter()
-            .flatten()
-        {
+        for qpath in quarantined_files {
             state.emit_alert(
                 TradeAlertKind::BrokerUnavailable,
                 &default_plugin,
@@ -548,6 +716,19 @@ impl GatewayState {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| self.config.risk_policy.clone())
+    }
+
+    /// Reconstruct active 30-day IRS wash-sale cooldowns directly from live broker fill history
+    /// merged with the durable local loss ledger (survives restarts, DB wipes, and corrupt state).
+    pub async fn active_wash_sale_cooldowns(&self, fills: &[Fill]) -> Vec<WashSaleCooldown> {
+        let now = Utc::now();
+        let fresh_losses = extract_realized_loss_events_from_fills(fills);
+        let persisted = {
+            let mut store = self.wash_sale_losses.lock().await;
+            store.merge_and_prune(&fresh_losses, now);
+            store.snapshot()
+        };
+        reconstruct_wash_sale_cooldowns(fills, &persisted, now)
     }
 
     /// Find an already-queued Stage B pending approval matching `(plugin_id, client_order_id)`

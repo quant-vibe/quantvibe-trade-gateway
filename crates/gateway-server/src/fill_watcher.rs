@@ -34,7 +34,7 @@ use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -261,6 +261,10 @@ pub struct SeenFillStore {
     tracked_order_ids: HashSet<String>,
     seen_set: HashSet<String>,
     seen_queue: VecDeque<String>,
+    /// Cumulative filled quantity watermark per `order_id` so instant-fill synthetic IDs,
+    /// Alpaca WS `execution_id`s, and `/v2/account/activities/FILL` IDs for the SAME fill
+    /// state never trigger duplicate callbacks, while larger partial fills still dispatch!
+    order_fill_watermark: BTreeMap<String, FixedDecimal>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -309,6 +313,7 @@ impl SeenFillStore {
                 tracked_order_ids: HashSet::new(),
                 seen_set,
                 seen_queue,
+                order_fill_watermark: BTreeMap::new(),
             },
             quarantined,
         )
@@ -363,6 +368,49 @@ impl SeenFillStore {
         if changed {
             self.persist_best_effort();
         }
+    }
+
+    /// Record `fill_id` if unseen AND (when `order_id` + positive cumulative `filled_qty` are
+    /// present) not already superseded by an equal/larger cumulative fill watermark for the same
+    /// order. Prevents duplicate callbacks when instant-fill (`instant-fill-*`), Alpaca WS
+    /// (`execution_id`), and `list_fills` (`ts::uuid`) report distinct IDs for the same fill,
+    /// while still dispatching every subsequent partial fill that increases cumulative qty!
+    pub fn record_event_if_new(&mut self, order_id: &str, fill_id: &str, filled_qty: &str) -> bool {
+        let clean_fill = fill_id.trim();
+        if clean_fill.is_empty() {
+            return false;
+        }
+        if self.seen_set.contains(clean_fill) {
+            return false;
+        }
+        let clean_ord = order_id.trim();
+        let parsed_qty = FixedDecimal::from_str_rounded(filled_qty.trim())
+            .ok()
+            .filter(|q| q.is_positive());
+        if !clean_ord.is_empty() {
+            if let Some(qty) = parsed_qty {
+                if let Some(prev_qty) = self.order_fill_watermark.get(clean_ord) {
+                    if qty <= *prev_qty {
+                        // Still record this fill_id as seen so future polls skip it immediately.
+                        if self.insert_inner(clean_fill) {
+                            self.persist_best_effort();
+                        }
+                        return false;
+                    }
+                }
+                self.order_fill_watermark.insert(clean_ord.to_string(), qty);
+                if self.order_fill_watermark.len() > MAX_SEEN_FILL_IDS {
+                    if let Some(first_key) = self.order_fill_watermark.keys().next().cloned() {
+                        self.order_fill_watermark.remove(&first_key);
+                    }
+                }
+            }
+        }
+        if !self.insert_inner(clean_fill) {
+            return false;
+        }
+        self.persist_best_effort();
+        true
     }
 
     /// Record `fill_id` if unseen, persisting durably. Returns `true` iff this fill is NEW.
@@ -652,6 +700,11 @@ pub fn build_callback_event_from_fill(
         fill.executed_at_utc.clone()
     };
 
+    let filled_qty = matched
+        .map(|o| o.filled_qty)
+        .filter(|q| q.is_positive())
+        .unwrap_or(fill.qty);
+
     OrderFillCallbackEvent {
         fill_id: fill.id.clone(),
         order_id: fill.order_id.clone(),
@@ -661,7 +714,7 @@ pub fn build_callback_event_from_fill(
         symbol: canonicalize_symbol(&fill.symbol),
         asset_type,
         side: fill.side.as_str().to_string(),
-        filled_qty: fill.qty.to_string(),
+        filled_qty: filled_qty.to_string(),
         filled_avg_price: filled_avg_price.to_string(),
         order_status,
         order_class,
@@ -893,13 +946,26 @@ pub fn parse_alpaca_trade_update_event(
         "buy"
     }
     .to_string();
-    let filled_qty = data
-        .get("qty")
+    // Prefer cumulative `order.filled_qty` when positive so partial fills (e.g. 7/10 then 3/10)
+    // report cumulative filled quantity `10` rather than only the last incremental chunk `3`!
+    let order_cum_qty = order
+        .get("filled_qty")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| order.get("filled_qty").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && FixedDecimal::from_str_rounded(s)
+                    .ok()
+                    .is_some_and(|q| q.is_positive())
+        });
+    let filled_qty = order_cum_qty
+        .or_else(|| {
+            data.get("qty")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("0")
-        .trim()
         .to_string();
     let filled_avg_price = order
         .get("filled_avg_price")
@@ -1018,14 +1084,14 @@ pub async fn poll_plugin_once(
     let mut events = Vec::new();
     // Iterate oldest-to-newest so callbacks fire in chronological fill order.
     for fill in fills.iter().rev() {
+        let mut event = build_callback_event_from_fill(&plugin_id, fill, &all_orders);
         let is_new = {
             let mut guard = state.seen_fills.lock().await;
-            guard.record_if_new(&fill.id)
+            guard.record_event_if_new(&event.order_id, &event.fill_id, &event.filled_qty)
         };
         if !is_new {
             continue;
         }
-        let mut event = build_callback_event_from_fill(&plugin_id, fill, &all_orders);
         // Primary gateway-owned exit arming runs BEFORE callback dispatch so exits arm with zero
         // hop latency even if quant-agent is offline or restarting.
         arm_exit_on_fill_event(state, plugin, &mut event).await;
@@ -1133,7 +1199,7 @@ pub async fn handle_realtime_fill_event(
 ) -> bool {
     let is_new = {
         let mut guard = state.seen_fills.lock().await;
-        guard.record_if_new(&event.fill_id)
+        guard.record_event_if_new(&event.order_id, &event.fill_id, &event.filled_qty)
     };
     if !is_new {
         return false;
@@ -1179,6 +1245,18 @@ pub async fn handle_realtime_fill_event(
     true
 }
 
+fn is_alpaca_ws_auth_rejected(raw_json: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
+        return false;
+    };
+    val.get("stream").and_then(Value::as_str) == Some("authorization")
+        && val
+            .get("data")
+            .and_then(|d| d.get("status"))
+            .and_then(Value::as_str)
+            .is_some_and(|st| st.eq_ignore_ascii_case("unauthorized"))
+}
+
 async fn run_alpaca_ws_loop(state: Arc<GatewayState>, spec: TradeUpdatesStreamSpec) {
     let TradeUpdatesStreamSpec::Alpaca {
         plugin_id,
@@ -1219,15 +1297,48 @@ async fn run_alpaca_ws_loop(state: Arc<GatewayState>, spec: TradeUpdatesStreamSp
                     continue;
                 }
 
-                while let Some(frame) = ws.next().await {
-                    match frame {
+                let ws_idle_timeout = Duration::from_secs(45);
+                let mut awaiting_pong = false;
+
+                loop {
+                    let next_frame = match tokio::time::timeout(ws_idle_timeout, ws.next()).await {
+                        Ok(Some(frame)) => {
+                            awaiting_pong = false;
+                            frame
+                        }
+                        Ok(None) => {
+                            info!(plugin_id = %plugin_id, "Alpaca trade_updates WebSocket ended; reconnecting");
+                            break;
+                        }
+                        Err(_) => {
+                            if awaiting_pong {
+                                warn!(plugin_id = %plugin_id, "Alpaca trade_updates WebSocket keepalive pong timed out; reconnecting");
+                                break;
+                            }
+                            awaiting_pong = true;
+                            if let Err(e) = ws.send(Message::Ping(Vec::new().into())).await {
+                                warn!(plugin_id = %plugin_id, error = %e, "Alpaca WS keepalive ping failed; reconnecting");
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    match next_frame {
                         Ok(Message::Text(txt)) => {
+                            if is_alpaca_ws_auth_rejected(txt.as_str()) {
+                                warn!(plugin_id = %plugin_id, "Alpaca trade_updates WebSocket authorization rejected; reconnecting with backoff");
+                                break;
+                            }
                             if let Some(ev) = parse_alpaca_trade_update_event(&plugin_id, txt.as_str()) {
                                 let _ = handle_realtime_fill_event(&state, ev).await;
                             }
                         }
                         Ok(Message::Binary(bin)) => {
                             if let Ok(txt) = std::str::from_utf8(&bin) {
+                                if is_alpaca_ws_auth_rejected(txt) {
+                                    warn!(plugin_id = %plugin_id, "Alpaca trade_updates WebSocket authorization rejected (binary frame); reconnecting with backoff");
+                                    break;
+                                }
                                 if let Some(ev) = parse_alpaca_trade_update_event(&plugin_id, txt) {
                                     let _ = handle_realtime_fill_event(&state, ev).await;
                                 }
@@ -1235,6 +1346,9 @@ async fn run_alpaca_ws_loop(state: Arc<GatewayState>, spec: TradeUpdatesStreamSp
                         }
                         Ok(Message::Ping(payload)) => {
                             let _ = ws.send(Message::Pong(payload)).await;
+                        }
+                        Ok(Message::Pong(_)) => {
+                            awaiting_pong = false;
                         }
                         Ok(Message::Close(_)) => {
                             info!(plugin_id = %plugin_id, "Alpaca trade_updates WebSocket closed; reconnecting");

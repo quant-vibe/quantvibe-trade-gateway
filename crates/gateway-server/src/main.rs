@@ -1,7 +1,9 @@
 //! `quantvibe-trade-gateway` CLI entry point.
 
 use clap::{Parser, Subcommand};
-use gateway_core::{ExecutionEnvironment, FixedDecimal, LiveSafetyLocks, SecretString};
+use gateway_core::{
+    ExecutionEnvironment, FixedDecimal, LiveSafetyLocks, SecretString, WashSalePolicy,
+};
 use gateway_plugin_sdk::{serve_stdio_protobuf_plugin, PluginManifest, PluginRegistry};
 use gateway_server::{
     build_router, spawn_fill_watcher, BarkConfig, GatewayConfigFile, GatewayServerConfig,
@@ -250,6 +252,15 @@ async fn main() {
                 risk_policy.require_bracket_on_entry =
                     matches!(raw.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
             }
+            if let Some(raw) = non_empty_env("QUANT_GATEWAY_WASH_SALE_POLICY") {
+                match WashSalePolicy::parse_str(&raw) {
+                    Ok(ws) => risk_policy.wash_sale_policy = ws,
+                    Err(e) => {
+                        eprintln!("Invalid QUANT_GATEWAY_WASH_SALE_POLICY: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            }
 
             let effective_default = cfg_file
                 .as_ref()
@@ -259,7 +270,17 @@ async fn main() {
             let registry = PluginRegistry::new(&effective_default);
             // Register deterministic zero-key PaperSim in paper mode.
             if env.is_paper() {
-                let _ = registry.register(Arc::new(PaperSimPlugin::default()));
+                let sim = PaperSimPlugin::default();
+                if let Some(raw_ts) = non_empty_env("QUANT_GATEWAY_PAPERSIM_CLOCK_UTC") {
+                    match chrono::DateTime::parse_from_rfc3339(&raw_ts) {
+                        Ok(dt) => sim.set_clock_utc(Some(dt.with_timezone(&chrono::Utc))).await,
+                        Err(e) => {
+                            eprintln!("Invalid QUANT_GATEWAY_PAPERSIM_CLOCK_UTC {raw_ts:?}: {e}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                let _ = registry.register(Arc::new(sim));
             }
 
             // Auto-register built-in Alpaca plugin if isolated env vars are provided.

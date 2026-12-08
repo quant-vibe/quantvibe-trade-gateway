@@ -473,6 +473,8 @@ message UserTradingPreferences {
   string updated_at_utc = 16;
   // Mandatory broker-native bracket protection on opening equity entries (defaults true if omitted).
   optional bool require_bracket_on_entry = 17;
+  // IRS 30-day wash-sale realized-loss protection ("block" default | "warn" | "off").
+  optional string wash_sale_policy = 18;
 }
 
 // Secret-redacted trade & guardrail lifecycle alert emitted inside the gateway.

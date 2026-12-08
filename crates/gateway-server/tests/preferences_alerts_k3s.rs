@@ -246,6 +246,7 @@ async fn preferences_stage_b_approval_and_write_only_trade_alerts_end_to_end() {
         approval_threshold_usd: Some(DecimalValue::from(FixedDecimal::from_i64(2_000).unwrap())),
         updated_at_utc: String::new(),
         require_bracket_on_entry: None, // omitted on wire -> must default to true (fail-closed)
+        wash_sale_policy: None,         // omitted on wire -> must default to "block" (fail-closed)
     };
     let put_prefs = http
         .put(format!("{base}/v1/preferences"))
@@ -261,6 +262,7 @@ async fn preferences_stage_b_approval_and_write_only_trade_alerts_end_to_end() {
     assert_eq!(saved_prefs.allowed_symbols, vec!["BRK-B"]);
     assert_eq!(saved_prefs.approval_threshold_usd.unwrap().units, 2_000);
     assert_eq!(saved_prefs.require_bracket_on_entry, Some(true));
+    assert_eq!(saved_prefs.wash_sale_policy.as_deref(), Some("block"));
 
     // 5. Blocked symbol `AAPL` is rejected 422 by User Preferences and emits `order_rejected_by_policy` alert!
     let rej = http

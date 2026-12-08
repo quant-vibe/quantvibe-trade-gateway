@@ -33,7 +33,7 @@ use gateway_core::{
     ApprovalStatus, Asset, AssetClass, FillFilter, GatewayError, MarketClock, Order, OrderFilter,
     OrderRequest, OrderStatus, PendingApprovalOrder, PolicyContext, PolicyDecision,
     ReplaceOrderRequest, SaveAlertDestinationRequest, SaveCredentialsRequest, TradeAlertKind,
-    UserTradingPreferences,
+    UserTradingPreferences, WashSalePolicy,
 };
 use gateway_plugin_sdk::{
     dispatch_proto_request, enforce_no_policy_weakening, execute_approved_order_pipeline,
@@ -468,6 +468,14 @@ async fn submit_order_checked_locked(
         }
     };
     let positions = plugin.list_positions().await?;
+    let open_orders = plugin
+        .list_orders(&OrderFilter {
+            status: Some("open".to_string()),
+            limit: Some(500),
+            symbols: vec![req.symbol.clone()],
+        })
+        .await
+        .unwrap_or_default();
     let (market_clock, asset) = resolve_policy_clock_and_asset(
         state,
         plugin.as_ref(),
@@ -482,6 +490,18 @@ async fn submit_order_checked_locked(
     let daily_pnl = state.effective_daily_pnl(&account);
 
     let mut effective_policy = state.current_risk_policy();
+    let wash_sale_cooldowns = if effective_policy.wash_sale_policy != WashSalePolicy::Off {
+        let fills = plugin
+            .list_fills(&FillFilter {
+                symbol: None,
+                limit: Some(500),
+            })
+            .await
+            .unwrap_or_default();
+        state.active_wash_sale_cooldowns(&fills).await
+    } else {
+        Vec::new()
+    };
     // On broker plugins that do not support native atomic brackets (e.g. Robinhood), permit
     // opening simple orders when either gateway-managed exit targets are attached OR programmatic
     // fill callbacks are registered so exits are armed automatically upon fill.
@@ -506,6 +526,9 @@ async fn submit_order_checked_locked(
         orders_submitted_today: orders_today,
         reference_price: req.reference_price,
         market_clock,
+        open_orders,
+        exclude_order_id: None,
+        wash_sale_cooldowns,
     };
 
     // Determine whether this is a simple opening order carrying a gateway-managed exit plan
@@ -664,7 +687,7 @@ async fn submit_order_checked_locked(
                 arm_exit_on_fill_event(state, &plugin, &mut event).await;
                 let is_new = {
                     let mut seen = state.seen_fills.lock().await;
-                    seen.record_if_new(&event.fill_id)
+                    seen.record_event_if_new(&event.order_id, &event.fill_id, &event.filled_qty)
                 };
                 if is_new {
                     emit_fill_alert_and_dispatch(state, &event).await;
@@ -750,23 +773,25 @@ async fn replace_order_checked(
         .validate(state.config.environment, plugin_meta.environment)?;
 
     // Fetch existing order fail-closed so we know exact symbol, side, order_type, and prior qty/prices.
-    let existing = {
-        let open_orders = plugin
-            .list_orders(&OrderFilter {
-                status: Some("all".to_string()),
-                limit: Some(500),
-                symbols: Vec::new(),
-            })
-            .await?;
-        find_order_recursive(&open_orders, clean_id)
-            .cloned()
-            .ok_or_else(|| {
-                GatewayError::NotFound(format!(
-                    "order {clean_id:?} not found on plugin {:?}",
-                    plugin_meta.id
-                ))
-            })?
-    };
+    let all_orders = plugin
+        .list_orders(&OrderFilter {
+            status: Some("all".to_string()),
+            limit: Some(500),
+            symbols: Vec::new(),
+        })
+        .await?;
+    let existing = find_order_recursive(&all_orders, clean_id)
+        .cloned()
+        .ok_or_else(|| {
+            GatewayError::NotFound(format!(
+                "order {clean_id:?} not found on plugin {:?}",
+                plugin_meta.id
+            ))
+        })?;
+    let open_orders_for_guard: Vec<Order> = all_orders
+        .into_iter()
+        .filter(|o| !o.status.is_terminal())
+        .collect();
 
     let effective_req = build_effective_replaced_order_request(&existing, req)?;
 
@@ -818,6 +843,19 @@ async fn replace_order_checked(
         replace_policy.require_bracket_on_entry = false;
     }
 
+    let wash_sale_cooldowns = if replace_policy.wash_sale_policy != WashSalePolicy::Off {
+        let fills = plugin
+            .list_fills(&FillFilter {
+                symbol: None,
+                limit: Some(500),
+            })
+            .await
+            .unwrap_or_default();
+        state.active_wash_sale_cooldowns(&fills).await
+    } else {
+        Vec::new()
+    };
+
     let policy_ctx = PolicyContext {
         config: replace_policy,
         live_locks: state.config.live_locks,
@@ -830,6 +868,9 @@ async fn replace_order_checked(
         orders_submitted_today: orders_today,
         reference_price: effective_req.reference_price,
         market_clock,
+        open_orders: open_orders_for_guard,
+        exclude_order_id: Some(clean_id.to_string()),
+        wash_sale_cooldowns,
     };
 
     // LAYER 1: Non-bypassable Common Policy Enforcement on the effective post-replace order!
@@ -1105,6 +1146,34 @@ async fn protobuf_rpc_endpoint(
                     req_id,
                     GatewayError::PolicyRejected(decision.rejection_reasons.join("; ")),
                 ),
+                Err(e) => proto_rpc_error_response(&state, req_id, e),
+            }
+        }
+        Some(PluginRpcRequestPayload::CancelOrder(cancel_req)) => {
+            let plugin = match state.registry.resolve(requested_plugin) {
+                Ok(p) => p,
+                Err(e) => return proto_rpc_error_response(&state, req_id, e),
+            };
+            let order_id = cancel_req.order_id.clone();
+            match plugin.cancel_order(&order_id).await {
+                Ok(()) => {
+                    let _ = state
+                        .exit_plans
+                        .lock()
+                        .await
+                        .on_exit_order_explicitly_canceled(&order_id);
+                    let resp = PluginRpcResponse {
+                        protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
+                        request_id: req_id,
+                        payload: Some(PluginRpcResponsePayload::CancelOrder(
+                            ProtoCancelOrderResponse {
+                                canceled: true,
+                                order_id,
+                            },
+                        )),
+                    };
+                    proto_bytes_response(StatusCode::OK, encode_proto(&resp))
+                }
                 Err(e) => proto_rpc_error_response(&state, req_id, e),
             }
         }
@@ -2087,6 +2156,37 @@ async fn list_exit_plans(State(state): State<Arc<GatewayState>>) -> Response {
     resp
 }
 
+/// Read-only inspection of active IRS 30-day wash-sale cooldowns (`GET /v1/wash-sales`).
+async fn list_wash_sales(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<PluginQuery>,
+) -> Response {
+    let plugin = match state.registry.resolve(q.plugin.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return error_response(&state, &headers, e),
+    };
+    let fills = plugin
+        .list_fills(&FillFilter {
+            symbol: None,
+            limit: Some(500),
+        })
+        .await
+        .unwrap_or_default();
+    let cooldowns = state.active_wash_sale_cooldowns(&fills).await;
+    let policy = state.current_risk_policy().wash_sale_policy;
+    let mut resp = (
+        StatusCode::OK,
+        Json(json!({
+            "wash_sale_policy": policy.as_str(),
+            "cooldowns": cooldowns,
+        })),
+    )
+        .into_response();
+    apply_security_headers(&mut resp, false);
+    resp
+}
+
 /// Build the complete Axum router with binary Protobuf `/rpc`, negotiated `/v1/*` endpoints,
 /// User Trading Preferences, Stage B Approval Queue, Trade Alerts, k3s `/healthz` + `/readyz`,
 /// write-only credential vault, embedded zero-leak UI, and security middleware.
@@ -2133,6 +2233,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/v1/callbacks/register", post(register_fill_callback))
         .route("/v1/callbacks/status", get(fill_callbacks_status))
         .route("/v1/exit-plans", get(list_exit_plans))
+        .route("/v1/wash-sales", get(list_wash_sales))
         // STRICT write-only broker credential vault API (ZERO GET secret!)
         .route("/v1/credentials", post(save_credentials))
         .route("/v1/credentials/status", get(credentials_status))

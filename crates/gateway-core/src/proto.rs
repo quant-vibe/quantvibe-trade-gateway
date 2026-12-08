@@ -1601,6 +1601,8 @@ pub struct ProtoUserTradingPreferences {
     pub updated_at_utc: String,
     #[prost(bool, optional, tag = "17")]
     pub require_bracket_on_entry: Option<bool>,
+    #[prost(string, optional, tag = "18")]
+    pub wash_sale_policy: Option<String>,
 }
 
 impl From<&UserTradingPreferences> for ProtoUserTradingPreferences {
@@ -1623,6 +1625,7 @@ impl From<&UserTradingPreferences> for ProtoUserTradingPreferences {
             approval_threshold_usd: opt_dec_to_proto(p.approval_threshold_usd),
             updated_at_utc: p.updated_at_utc.clone(),
             require_bracket_on_entry: Some(p.require_bracket_on_entry),
+            wash_sale_policy: Some(p.wash_sale_policy.as_str().to_string()),
         }
     }
 }
@@ -1632,6 +1635,10 @@ impl TryFrom<ProtoUserTradingPreferences> for UserTradingPreferences {
 
     fn try_from(p: ProtoUserTradingPreferences) -> Result<Self, Self::Error> {
         let defaults = UserTradingPreferences::default();
+        let wash_sale_policy = match p.wash_sale_policy {
+            Some(ref raw) if !raw.trim().is_empty() => crate::wash_sale::WashSalePolicy::parse_str(raw)?,
+            _ => defaults.wash_sale_policy,
+        };
         Ok(Self {
             allowed_symbols: p.allowed_symbols,
             blocked_symbols: p.blocked_symbols,
@@ -1663,6 +1670,7 @@ impl TryFrom<ProtoUserTradingPreferences> for UserTradingPreferences {
             require_bracket_on_entry: p
                 .require_bracket_on_entry
                 .unwrap_or(defaults.require_bracket_on_entry),
+            wash_sale_policy,
             updated_at_utc: p.updated_at_utc,
         })
     }

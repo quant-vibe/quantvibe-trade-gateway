@@ -21,6 +21,10 @@ use crate::types::{
     Account, Asset, AssetClass, ExecutionEnvironment, MarketClock, Order, OrderClass, OrderRequest,
     OrderSide, OrderType, Position, PositionIntent, ReplaceOrderRequest, TimeInForce,
 };
+use crate::wash_sale::{
+    check_opposite_side_wash_trade_conflict, wash_sale_matches_order, WashSaleCooldown,
+    WashSalePolicy,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -134,6 +138,9 @@ pub struct RiskPolicyConfig {
     /// on opening US equity entries (default `true`, fail-closed against orphaned holdings).
     #[serde(default = "default_true")]
     pub require_bracket_on_entry: bool,
+    /// Configurable IRS 30-day wash-sale realized-loss protection (`block` default | `warn` | `off`).
+    #[serde(default)]
+    pub wash_sale_policy: WashSalePolicy,
 }
 
 fn default_true() -> bool {
@@ -164,6 +171,7 @@ impl Default for RiskPolicyConfig {
             require_approval: false,
             approval_threshold_usd: None,
             require_bracket_on_entry: true,
+            wash_sale_policy: WashSalePolicy::Block,
         }
     }
 }
@@ -216,6 +224,12 @@ pub struct PolicyContext {
     pub reference_price: Option<FixedDecimal>,
     /// Optional US market clock snapshot for session-aware extended/overnight/closed enforcement.
     pub market_clock: Option<MarketClock>,
+    /// Live active open orders on the broker for always-ON opposite-side wash-trade cross guard.
+    pub open_orders: Vec<Order>,
+    /// Optional order ID excluded from opposite-side conflict check (used by `replace_order`).
+    pub exclude_order_id: Option<String>,
+    /// Active 30-day IRS realized-loss wash-sale cooldowns reconstructed from broker fill history.
+    pub wash_sale_cooldowns: Vec<WashSaleCooldown>,
 }
 
 /// Validate `client_order_id` syntax (`1..=128` safe ASCII characters).
@@ -507,6 +521,58 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                 true,
                 format!("symbol {canonical_symbol} permitted"),
             );
+        }
+    }
+
+    // 5b. Always-ON opposite-side wash-trade cross guard (fail-closed across ALL modes!)
+    if let Some(conflict_reason) = check_opposite_side_wash_trade_conflict(
+        order,
+        &ctx.open_orders,
+        ctx.exclude_order_id.as_deref(),
+    ) {
+        record("WASH_TRADE_OPPOSITE_ORDER_CONFLICT", false, conflict_reason);
+    }
+
+    // 5c. Configurable IRS 30-day wash-sale realized-loss protection (`block` default | `warn` | `off`).
+    //     Applies ONLY to opening BUY / BUY_TO_OPEN orders; closing risk-reducing exits are ALWAYS allowed!
+    if order.side == OrderSide::Buy
+        && !risk_reducing
+        && ctx.config.wash_sale_policy != WashSalePolicy::Off
+    {
+        if let Some(cooldown) = ctx
+            .wash_sale_cooldowns
+            .iter()
+            .find(|c| wash_sale_matches_order(&canonical_symbol, &asset_class, c))
+        {
+            match ctx.config.wash_sale_policy {
+                WashSalePolicy::Block => {
+                    record(
+                        "WASH_SALE_COOLDOWN_ACTIVE",
+                        false,
+                        format!(
+                            "opening BUY on {canonical_symbol} blocked by 30-day IRS wash-sale guard (realized loss {} on {} closed {}; safe re-entry date: {})",
+                            cooldown.realized_loss,
+                            cooldown.symbol,
+                            cooldown.loss_date_et,
+                            cooldown.safe_reentry_date
+                        ),
+                    );
+                }
+                WashSalePolicy::Warn => {
+                    record(
+                        "WASH_SALE_COOLDOWN_WARN",
+                        true,
+                        format!(
+                            "warning: opening BUY on {canonical_symbol} falls inside 30-day IRS wash-sale window (realized loss {} on {} closed {}; safe re-entry date: {})",
+                            cooldown.realized_loss,
+                            cooldown.symbol,
+                            cooldown.loss_date_et,
+                            cooldown.safe_reentry_date
+                        ),
+                    );
+                }
+                WashSalePolicy::Off => {}
+            }
         }
     }
 
@@ -2147,6 +2213,9 @@ mod tests {
             orders_submitted_today: 0,
             reference_price: None,
             market_clock: None,
+            open_orders: Vec::new(),
+            exclude_order_id: None,
+            wash_sale_cooldowns: Vec::new(),
         };
 
         // Order using BRK.B matches allowlist BRK-B and sells 5 of 10 shares -> ALLOWED.
@@ -2185,6 +2254,9 @@ mod tests {
             orders_submitted_today: 0,
             reference_price: Some(FixedDecimal::from_i64(200).unwrap()),
             market_clock: None,
+            open_orders: Vec::new(),
+            exclude_order_id: None,
+            wash_sale_cooldowns: Vec::new(),
         };
 
         // Fractional extended-hours order rejected.
@@ -2248,6 +2320,9 @@ mod tests {
             orders_submitted_today: 0,
             reference_price: None,
             market_clock: None,
+            open_orders: Vec::new(),
+            exclude_order_id: None,
+            wash_sale_cooldowns: Vec::new(),
         };
 
         // Attempting to write a SECOND short call when 100/100 shares are already encumbered -> REJECTED!
@@ -2338,6 +2413,9 @@ mod tests {
             orders_submitted_today: 0,
             reference_price: Some(FixedDecimal::from_i64(450).unwrap()),
             market_clock: Some(overnight_clock.clone()),
+            open_orders: Vec::new(),
+            exclude_order_id: None,
+            wash_sale_cooldowns: Vec::new(),
         };
 
         // 1. BRK.B LIMIT + DAY + whole qty + extended_hours=true -> ALLOWED!
@@ -2506,6 +2584,9 @@ mod tests {
             orders_submitted_today: 0,
             reference_price: Some(FixedDecimal::from_i64(200).unwrap()),
             market_clock: None,
+            open_orders: Vec::new(),
+            exclude_order_id: None,
+            wash_sale_cooldowns: Vec::new(),
         };
 
         // 1. Naked simple equity BUY -> REJECTED by default!
