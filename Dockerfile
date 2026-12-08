@@ -21,7 +21,7 @@ COPY crates ./crates
 COPY deploy ./deploy
 
 ENV CARGO_BUILD_JOBS=12
-RUN --mount=type=cache,id=cargo-reg-qgw,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,id=cargo-reg-qgw-${TARGETARCH},target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-target-qgw-${TARGETARCH},target=/src/target \
     set -eu; \
     if [ "${TARGETARCH}" = "arm64" ] && [ "${BUILDARCH}" != "arm64" ]; then \
