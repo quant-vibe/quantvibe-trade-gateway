@@ -6,7 +6,9 @@
 #   2. quant-agent (separate container): holds ONLY QUANTVIBE_API_KEY + TRADE_GATEWAY_AUTH_TOKEN
 #      (plus optional BYOK OPENAI_API_KEY in 2-container mode). NEVER holds raw broker API keys;
 #      submits ALL trades over authenticated Binary Protobuf.
-#   3. Optional isolated AI sidecar (`agent-acp` / `agent-codex` sandbox): holds ONLY AI/LLM API keys.
+#   3. Optional isolated AI sidecar:
+#      - `agent-acp`: holds ONLY your logged-in ACP CLI OAuth session JSON (mounted read-only 0600 or secret-staged — NO studio/LLM API key needed!).
+#      - `agent-codex`: holds ONLY OPENAI_API_KEY (only needed when using Codex).
 
 services:
   trade-gateway:

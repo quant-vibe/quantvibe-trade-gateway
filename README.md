@@ -12,9 +12,10 @@ All trades MUST pass through `quantvibe-trade-gateway`. Credentials are strictly
 
 | Container | Holds Exclusively | Never Holds |
 | --- | --- | --- |
-| **`quantvibe-trade-gateway`** (this repo, distroless Rust) | **Broker API keys** (`ALPACA_*`, `ROBINHOOD_*`), encrypted `0600` vault key, write-only alert webhook secrets | LLM API keys, `QUANTVIBE_API_KEY` |
-| **`quant-agent`** (trading runtime) | Per-user **`QUANTVIBE_API_KEY`** + **`TRADE_GATEWAY_AUTH_TOKEN`** (submits all orders over authenticated Binary Protobuf `POST /rpc`) | Raw broker API keys, LLM API keys |
-| **`agent-acp` / `agent-codex`** (optional isolated AI sidecar) | **AI / LLM API keys** | Broker API keys, `QUANTVIBE_API_KEY` |
+| **`quantvibe-trade-gateway`** (this repo, distroless Rust) | **Broker API keys** (`ALPACA_*`, `ROBINHOOD_*`), encrypted `0600` vault key, write-only alert webhook secrets | LLM API keys, ACP OAuth files, `QUANTVIBE_API_KEY` |
+| **`quant-agent`** (trading runtime) | Optional **`QUANTVIBE_API_KEY`** + **`TRADE_GATEWAY_AUTH_TOKEN`** + optional **`QUANTVIBE_SWARM_TOKEN`** (submits all orders over authenticated Binary Protobuf `POST /rpc`) | Raw broker API keys, ACP OAuth files |
+| **`agent-acp`** (optional isolated ACP CLI sidecar) | **Logged-in ACP CLI OAuth session JSON** (mounted read-only `0600` or secret-staged into tmpfs — **no cloud studio or LLM API key needed**) | Broker API keys, `QUANTVIBE_API_KEY`, `OPENAI_API_KEY` |
+| **`agent-codex`** (optional isolated Codex sidecar) | **`OPENAI_API_KEY`** (only needed when using Codex) | Broker API keys, `QUANTVIBE_API_KEY` |
 
 ---
 
@@ -55,7 +56,8 @@ For managed or private cluster hosting (e.g., running your live trading account 
 
 - **Non-Bypassable Two-Layer Validation & Enforcement Pipeline:**
   - **Layer 1 — Common Layer (`gateway-core`):** Always executes BEFORE any broker plugin hook is called:
-    - Persistent **User Trading Preferences** (`GET`/`PUT /v1/preferences`): allowed/blocked symbols (canonically matching `BRK.B` <-> `BRK-B`, `BF.B` <-> `BF-B`), `allow_equities`, `allow_options`, `allow_short_equity`, `allow_extended_hours`, `allow_fractional_shares`, `max_order_notional`, `max_single_position_pct`, `max_daily_loss`, `max_drawdown_pct`, `max_orders_per_day`, and Stage B `require_approval` / `approval_threshold_usd`.
+    - Persistent **User Trading Preferences** (`GET`/`PUT /v1/preferences`): allowed/blocked symbols (canonically matching `BRK.B` <-> `BRK-B`, `BF.B` <-> `BF-B`), `allow_equities`, `allow_options`, `allow_short_equity`, `allow_extended_hours`, `allow_fractional_shares`, `max_order_notional`, `max_single_position_pct`, `max_daily_loss`, `max_drawdown_pct`, `max_orders_per_day`, `wash_sale_policy` (`"block"` default / `"warn"` in UI), and Stage B `require_approval` / `approval_threshold_usd`.
+    - **Wash-Trade & 30-Day IRS Wash-Sale Guards:** Always-ON opposite-side wash-trade crossing guard (`WASH_TRADE_OPPOSITE_ORDER_CONFLICT`) plus a configurable IRS Section 1091 30-day wash-sale cooldown (`wash_sale_policy: "block"` default, configurable `Block` / `Warn` via UI `<select>`, covering exact symbol + underlying ↔ CALL equivalence and reconstructing realized losses from broker fill history if local state is lost).
     - Fixed-point `10^-9` positive qty/price/notional and cross-leg Bracket / OCO / OTO price geometry checks.
     - Dual live-execution lock (`QUANT_ALLOW_LIVE_EXECUTION=1` AND `QUANT_CONFIRM_LIVE_EXECUTION=true`), kill switch, idempotent `client_order_id`, short-option collateral exposure, covered-call share encumbrance, and closing over-sell / short-flip prevention.
   - **Layer 2 — Broker Plugin Layer (`BrokerPlugin`):** Additive broker-specific validation & wire customization (`format_symbol`, `validate_broker_order`, `customize_wire_order`) plus an **anti-weakening guard** proving no plugin can ever mutate validated risk parameters.
@@ -103,6 +105,7 @@ For managed or private cluster hosting (e.g., running your live trading account 
 | `POST /v1/callbacks/register` | JSON (authenticated) | Register an SSRF-validated programmatic order-fill callback URL (HMAC-SHA256 signed with `TRADE_GATEWAY_AUTH_TOKEN`) |
 | `GET /v1/callbacks/status` | JSON | Metadata-only fill callback registration & delivery status |
 | `GET /v1/exit-plans` | JSON | Read-only status of gateway-owned write-ahead exit arming plans |
+| `GET /v1/wash-sales` | JSON | Active 30-day IRS wash-sale cooldowns & effective `wash_sale_policy` |
 | `POST /v1/kill-switch` | Protobuf / JSON | Arm or disarm emergency trading halt (emits `kill_switch_tripped` alert) |
 | `GET` / `PUT /v1/preferences` | Protobuf / JSON | View & update persistent User Trading Preferences |
 | `GET /v1/approvals` | Protobuf / JSON | List Stage B pending/resolved operator approval queue |
