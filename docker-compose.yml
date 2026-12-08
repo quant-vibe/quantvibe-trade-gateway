@@ -23,8 +23,8 @@ services:
     cap_drop:
       - ALL
     ports:
-      # Loopback-only exposure on user's host by default (8788 avoids colliding with quant-agent Control UI on 8787).
-      - "127.0.0.1:8788:8788"
+      # Defaults to 127.0.0.1; on a NAS set QUANT_GATEWAY_BIND_HOST=<NAS_LAN_IP> in .env
+      - "${QUANT_GATEWAY_BIND_HOST:-127.0.0.1}:8788:8788"
     environment:
       QUANT_GATEWAY_BIND: "0.0.0.0:8788"
       QUANT_GATEWAY_ENVIRONMENT: "${QUANT_GATEWAY_ENVIRONMENT:-paper}"
