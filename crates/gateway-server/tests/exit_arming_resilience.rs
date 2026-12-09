@@ -38,6 +38,8 @@ struct FaultBrokerInner {
     submitted_wire_requests: Vec<OrderRequest>,
     replaced_requests: Vec<(String, ReplaceOrderRequest)>,
     clock_open: bool,
+    clock_override: Option<MarketClock>,
+    overnight_tradable_override: Option<bool>,
     /// If > 0, next N exit submissions accept the order internally THEN return Unavailable (timeout).
     accept_then_timeout_exit_count: usize,
     /// If > 0, next N exit submissions fail with 503 Unavailable WITHOUT accepting the order.
@@ -74,7 +76,32 @@ impl FaultInjectingBroker {
     }
 
     async fn set_clock_open(&self, open: bool) {
-        self.inner.lock().await.clock_open = open;
+        let mut st = self.inner.lock().await;
+        st.clock_open = open;
+        st.clock_override = None;
+    }
+
+    async fn set_clock(&self, clock: MarketClock) {
+        let mut st = self.inner.lock().await;
+        st.clock_open = clock.is_open;
+        st.clock_override = Some(clock);
+    }
+
+    async fn set_overnight_tradable(&self, tradable: bool) {
+        self.inner.lock().await.overnight_tradable_override = Some(tradable);
+    }
+
+    async fn set_live_position_price(&self, symbol: &str, price: &str) {
+        let canon = canonicalize_symbol(symbol);
+        let px = FixedDecimal::from_str_exact(price).unwrap();
+        let mut st = self.inner.lock().await;
+        if let Some(pos) = st.positions.get_mut(&canon) {
+            pos.current_price = px;
+        }
+    }
+
+    async fn submitted_wire_requests(&self) -> Vec<OrderRequest> {
+        self.inner.lock().await.submitted_wire_requests.clone()
     }
 
     async fn set_accept_then_timeout_exit_count(&self, n: usize) {
@@ -232,7 +259,11 @@ impl BrokerPlugin for FaultInjectingBroker {
     }
 
     async fn get_clock(&self) -> Result<MarketClock, GatewayError> {
-        let open = self.inner.lock().await.clock_open;
+        let st = self.inner.lock().await;
+        if let Some(ref c) = st.clock_override {
+            return Ok(c.clone());
+        }
+        let open = st.clock_open;
         Ok(MarketClock {
             timestamp_utc: Utc::now().to_rfc3339(),
             is_open: open,
@@ -321,6 +352,7 @@ impl BrokerPlugin for FaultInjectingBroker {
     async fn get_asset(&self, symbol: &str) -> Result<Asset, GatewayError> {
         let canon = canonicalize_symbol(symbol);
         let is_opt = is_occ_option_symbol(&canon);
+        let ov = self.inner.lock().await.overnight_tradable_override;
         Ok(Asset {
             symbol: canon.clone(),
             broker_symbol: canon,
@@ -337,7 +369,7 @@ impl BrokerPlugin for FaultInjectingBroker {
             shortable: !is_opt,
             easy_to_borrow: !is_opt,
             fractionable: !is_opt,
-            overnight_tradable: !is_opt,
+            overnight_tradable: ov.unwrap_or(!is_opt),
         })
     }
 
@@ -901,4 +933,139 @@ async fn scenario_6_corrupt_exit_plan_store_quarantines_cleanly_without_crash_or
     // Zero blind sell orders submitted for MSFT!
     assert!(broker.exit_orders().await.is_empty());
     assert_eq!(broker.list_positions().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn scenario_7_software_oco_stop_respects_extended_hours_and_closed_sessions() {
+    let dir = tempdir().unwrap();
+    // Non-OCO broker (e.g. Robinhood-style software-OCO) with extended-hours support
+    let broker = FaultInjectingBroker::new("robinhood", false, false);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let create_resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "AAPL",
+            "asset_class": "us_equity",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "5",
+            "limit_price": "200.00",
+            "client_order_id": "sw-oco-ext-entry-1",
+            "reference_price": "200.00",
+            "take_profit": { "limit_price": "220.00" },
+            "stop_loss": { "stop_price": "190.00", "limit_price": "189.00" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let entry_id = create_resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Fill during regular session -> arms resting Simple TP limit order.
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 5, "200.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+
+    let tp_orders = broker.exit_orders().await;
+    assert_eq!(tp_orders.len(), 1);
+    let tp_id = tp_orders[0].id.clone();
+
+    // Price breaches stop_loss ($188 <= $190).
+    broker.set_live_position_price("AAPL", "188.00").await;
+
+    // 1. During maintenance_break / closed: MUST defer (do NOT cancel resting TP!).
+    for phase in ["maintenance_break", "closed"] {
+        broker
+            .set_clock(MarketClock {
+                timestamp_utc: "2026-12-08T21:15:00Z".to_string(),
+                is_open: false,
+                next_open_utc: "2026-12-09T14:30:00Z".to_string(),
+                next_close_utc: "2026-12-09T21:00:00Z".to_string(),
+                session_phase: phase.to_string(),
+                can_trade_equities: false,
+                can_trade_options: false,
+                is_extended_hours: false,
+                schedule_mode: "23_5".to_string(),
+            })
+            .await;
+        reconcile_exit_plans_for_plugin(&state, &plugin).await;
+        let exits = broker.exit_orders().await;
+        assert_eq!(
+            exits.len(),
+            1,
+            "software stop must defer during {phase} without submitting a stop order"
+        );
+        assert_eq!(exits[0].id, tp_id);
+        assert!(
+            !exits[0].status.is_terminal(),
+            "resting TP must stay open during {phase}"
+        );
+    }
+
+    // 2. During overnight when asset is NOT overnight_tradable: MUST defer (do NOT cancel TP!).
+    broker.set_overnight_tradable(false).await;
+    broker
+        .set_clock(MarketClock {
+            timestamp_utc: "2026-12-09T03:00:00Z".to_string(),
+            is_open: false,
+            next_open_utc: "2026-12-09T14:30:00Z".to_string(),
+            next_close_utc: "2026-12-09T21:00:00Z".to_string(),
+            session_phase: "overnight".to_string(),
+            can_trade_equities: true,
+            can_trade_options: false,
+            is_extended_hours: true,
+            schedule_mode: "23_5".to_string(),
+        })
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert_eq!(broker.exit_orders().await.len(), 1);
+    assert!(!broker.exit_orders().await[0].status.is_terminal());
+
+    // 3. During after_hours with allow_extended_hours=true: cancels resting TP and submits
+    //    LIMIT + DAY + Simple + extended_hours=true protective stop!
+    broker
+        .set_clock(MarketClock {
+            timestamp_utc: "2026-12-08T22:00:00Z".to_string(),
+            is_open: false,
+            next_open_utc: "2026-12-09T14:30:00Z".to_string(),
+            next_close_utc: "2026-12-09T21:00:00Z".to_string(),
+            session_phase: "after_hours".to_string(),
+            can_trade_equities: true,
+            can_trade_options: false,
+            is_extended_hours: true,
+            schedule_mode: "23_5".to_string(),
+        })
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let exits = broker.exit_orders().await;
+    assert_eq!(exits.len(), 2, "software stop should cancel TP and submit protective stop");
+    assert_eq!(exits[0].status, OrderStatus::Canceled);
+    let stop_wire = broker
+        .submitted_wire_requests()
+        .await
+        .into_iter()
+        .last()
+        .expect("stop wire request");
+    assert_eq!(stop_wire.side, OrderSide::Sell);
+    assert_eq!(stop_wire.order_type, OrderType::Limit);
+    assert_eq!(stop_wire.order_class, OrderClass::Simple);
+    assert_eq!(stop_wire.time_in_force, TimeInForce::Day);
+    assert!(
+        stop_wire.extended_hours,
+        "after-hours software stop MUST set extended_hours=true"
+    );
+    assert_eq!(
+        stop_wire.limit_price,
+        Some(FixedDecimal::from_str_exact("189.00").unwrap())
+    );
 }
