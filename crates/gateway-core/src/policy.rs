@@ -1535,6 +1535,16 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                                     .to_string(),
                             );
                         }
+                        if order.order_class != OrderClass::Simple {
+                            record(
+                                "extended_hours_simple_only",
+                                false,
+                                format!(
+                                    "extended-hours orders require order_class=simple (got {})",
+                                    order.order_class.as_str()
+                                ),
+                            );
+                        }
                         if order.order_type != OrderType::Limit {
                             record(
                                 "extended_hours_limit_only",
@@ -1610,7 +1620,8 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                 );
             }
             match order.qty {
-                Some(q) if q.is_positive() && q.is_whole_integer() => {}
+                Some(q)
+                    if q.is_positive() && q.is_whole_integer() && order.notional.is_none() => {}
                 _ => {
                     ext_ok = false;
                     record(
@@ -2855,5 +2866,57 @@ mod tests {
             .rejection_reasons
             .iter()
             .any(|r| r.contains("extended_hours_required")));
+
+        // 4. Closed / maintenance_break sessions MUST also reject OCO/OTO with extended_hours=true!
+        ctx.exclude_order_id = None;
+        for phase in ["maintenance_break", "closed"] {
+            ctx.market_clock = Some(MarketClock {
+                timestamp_utc: "2026-12-08T21:15:00Z".to_string(),
+                is_open: false,
+                next_open_utc: "2026-12-09T14:30:00Z".to_string(),
+                next_close_utc: "2026-12-09T21:00:00Z".to_string(),
+                session_phase: phase.to_string(),
+                can_trade_equities: false,
+                can_trade_options: false,
+                is_extended_hours: false,
+                schedule_mode: "23_5".to_string(),
+            });
+            for cls in [OrderClass::Oco, OrderClass::Oto] {
+                let mut closed_complex_ext = oco_ext.clone();
+                closed_complex_ext.order_class = cls;
+                let d_closed = evaluate_pre_trade_policy(&closed_complex_ext, &ctx);
+                assert!(
+                    !d_closed.allowed,
+                    "expected {phase} rejection for {cls:?} with extended_hours=true"
+                );
+                assert!(
+                    d_closed
+                        .rejection_reasons
+                        .iter()
+                        .any(|r| r.contains("extended_hours_simple_only")),
+                    "expected extended_hours_simple_only during {phase} for {cls:?}, got {:?}",
+                    d_closed.rejection_reasons
+                );
+            }
+        }
+
+        // 5. No-clock fallback MUST reject extended_hours=true when notional is present alongside qty.
+        ctx.market_clock = None;
+        let mut notional_ext = base_order("AAPL", OrderSide::Sell, "10");
+        notional_ext.position_intent = Some(PositionIntent::SellToClose);
+        notional_ext.extended_hours = true;
+        notional_ext.time_in_force = TimeInForce::Day;
+        notional_ext.limit_price = Some(FixedDecimal::from_i64(205).unwrap());
+        notional_ext.notional = Some(FixedDecimal::from_i64(2050).unwrap());
+        let d_notional = evaluate_pre_trade_policy(&notional_ext, &ctx);
+        assert!(!d_notional.allowed);
+        assert!(
+            d_notional
+                .rejection_reasons
+                .iter()
+                .any(|r| r.contains("extended_hours_whole_shares")),
+            "expected extended_hours_whole_shares in no-clock fallback, got {:?}",
+            d_notional.rejection_reasons
+        );
     }
 }
