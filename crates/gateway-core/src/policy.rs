@@ -1322,6 +1322,17 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                                     .to_string(),
                             );
                         }
+                        if order.order_class != OrderClass::Simple {
+                            ext_ok = false;
+                            record(
+                                "extended_hours_simple_only",
+                                false,
+                                format!(
+                                    "extended-hours orders require order_class=simple (got {})",
+                                    order.order_class.as_str()
+                                ),
+                            );
+                        }
                         if order.order_type != OrderType::Limit {
                             ext_ok = false;
                             record(
@@ -1380,6 +1391,18 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                         false,
                         format!("{phase} session orders are permitted only for US equities"),
                     );
+                } else if ctx.exclude_order_id.is_some() && risk_reducing && !order.extended_hours {
+                    // Replacing an existing resting RTH-queued risk-reducing closing exit order
+                    // (e.g., GTC take-profit/stop-limit/OCO leg) in place preserves its RTH-only
+                    // session eligibility (`PATCH /v2/orders/{id}` cannot toggle `extended_hours`).
+                    record(
+                        "market_hours",
+                        true,
+                        format!(
+                            "allowing in-place replacement of resting RTH closing exit order during {phase}"
+                        ),
+                    );
+                    session_ok = false;
                 } else if !ctx.config.allow_extended_hours {
                     session_ok = false;
                     record(
@@ -1397,6 +1420,17 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                             false,
                             format!(
                                 "orders submitted during {phase} session MUST set extended_hours=true"
+                            ),
+                        );
+                    }
+                    if order.order_class != OrderClass::Simple {
+                        session_ok = false;
+                        record(
+                            "extended_hours_simple_only",
+                            false,
+                            format!(
+                                "{phase} orders require order_class=simple (got {})",
+                                order.order_class.as_str()
                             ),
                         );
                     }
@@ -1546,6 +1580,17 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                     "extended_hours_equity_only",
                     false,
                     "extended-hours orders are permitted only for US equities".to_string(),
+                );
+            }
+            if order.order_class != OrderClass::Simple {
+                ext_ok = false;
+                record(
+                    "extended_hours_simple_only",
+                    false,
+                    format!(
+                        "extended-hours orders require order_class=simple (got {})",
+                        order.order_class.as_str()
+                    ),
                 );
             }
             if order.order_type != OrderType::Limit {
@@ -2711,5 +2756,104 @@ mod tests {
         close_sell.position_intent = Some(PositionIntent::SellToClose);
         let d_close = evaluate_pre_trade_policy(&close_sell, &ctx);
         assert!(d_close.allowed, "{:?}", d_close.rejection_reasons);
+    }
+
+    #[test]
+    fn extended_hours_rejects_oto_oco_and_allows_inplace_rth_closing_replace() {
+        let mut ctx = PolicyContext {
+            config: RiskPolicyConfig {
+                allow_extended_hours: true,
+                require_bracket_on_entry: true,
+                max_order_notional: FixedDecimal::from_i64(50_000).unwrap(),
+                max_single_position_pct: FixedDecimal::from_str_exact("0.50").unwrap(),
+                ..RiskPolicyConfig::default()
+            },
+            live_locks: LiveSafetyLocks::default(),
+            plugin_environment: ExecutionEnvironment::Paper,
+            kill_switch: KillSwitchState::default(),
+            account: sample_account(ExecutionEnvironment::Paper),
+            positions: vec![Position {
+                symbol: "AAPL".to_string(),
+                broker_symbol: "AAPL".to_string(),
+                asset_class: AssetClass::UsEquity,
+                qty: FixedDecimal::from_i64(10).unwrap(),
+                avg_entry_price: FixedDecimal::from_i64(195).unwrap(),
+                current_price: FixedDecimal::from_i64(200).unwrap(),
+                market_value: FixedDecimal::from_i64(2000).unwrap(),
+                unrealized_pl: FixedDecimal::from_i64(50).unwrap(),
+                cost_basis: None,
+            }],
+            asset: Some(Asset {
+                symbol: "AAPL".to_string(),
+                broker_symbol: "AAPL".to_string(),
+                asset_class: AssetClass::UsEquity,
+                name: "Apple".to_string(),
+                exchange: "NASDAQ".to_string(),
+                status: "active".to_string(),
+                tradable: true,
+                marginable: true,
+                shortable: true,
+                easy_to_borrow: true,
+                fractionable: true,
+                overnight_tradable: true,
+            }),
+            daily_pnl: FixedDecimal::ZERO,
+            orders_submitted_today: 0,
+            reference_price: Some(FixedDecimal::from_i64(200).unwrap()),
+            market_clock: Some(MarketClock {
+                timestamp_utc: "2026-12-08T22:00:00Z".to_string(),
+                is_open: false,
+                next_open_utc: "2026-12-09T14:30:00Z".to_string(),
+                next_close_utc: "2026-12-09T21:00:00Z".to_string(),
+                session_phase: "after_hours".to_string(),
+                can_trade_equities: true,
+                can_trade_options: false,
+                is_extended_hours: true,
+                schedule_mode: "23_5".to_string(),
+            }),
+            open_orders: Vec::new(),
+            exclude_order_id: None,
+            wash_sale_cooldowns: Vec::new(),
+        };
+
+        // 1. OCO order with extended_hours=true MUST be rejected with extended_hours_simple_only.
+        let mut oco_ext = base_order("AAPL", OrderSide::Sell, "10");
+        oco_ext.position_intent = Some(PositionIntent::SellToClose);
+        oco_ext.order_class = OrderClass::Oco;
+        oco_ext.extended_hours = true;
+        oco_ext.time_in_force = TimeInForce::Day;
+        oco_ext.limit_price = Some(FixedDecimal::from_i64(205).unwrap());
+        let d_oco = evaluate_pre_trade_policy(&oco_ext, &ctx);
+        assert!(!d_oco.allowed);
+        assert!(
+            d_oco
+                .rejection_reasons
+                .iter()
+                .any(|r| r.contains("extended_hours_simple_only")),
+            "expected extended_hours_simple_only, got {:?}",
+            d_oco.rejection_reasons
+        );
+
+        // 2. Replacing an existing resting GTC RTH-only closing exit during after_hours -> ALLOWED!
+        ctx.exclude_order_id = Some("ord-existing-gtc-exit".to_string());
+        let mut gtc_exit_replace = base_order("AAPL", OrderSide::Sell, "10");
+        gtc_exit_replace.position_intent = Some(PositionIntent::SellToClose);
+        gtc_exit_replace.extended_hours = false;
+        gtc_exit_replace.time_in_force = TimeInForce::Gtc;
+        gtc_exit_replace.limit_price = Some(FixedDecimal::from_i64(206).unwrap());
+        let d_rep = evaluate_pre_trade_policy(&gtc_exit_replace, &ctx);
+        assert!(d_rep.allowed, "{:?}", d_rep.rejection_reasons);
+
+        // 3. Replacing an existing resting GTC RTH-only OPENING buy during after_hours -> STILL REJECTED!
+        let mut gtc_open_replace = base_order("AAPL", OrderSide::Buy, "5");
+        gtc_open_replace.extended_hours = false;
+        gtc_open_replace.time_in_force = TimeInForce::Gtc;
+        gtc_open_replace.limit_price = Some(FixedDecimal::from_i64(198).unwrap());
+        let d_open_rep = evaluate_pre_trade_policy(&gtc_open_replace, &ctx);
+        assert!(!d_open_rep.allowed);
+        assert!(d_open_rep
+            .rejection_reasons
+            .iter()
+            .any(|r| r.contains("extended_hours_required")));
     }
 }

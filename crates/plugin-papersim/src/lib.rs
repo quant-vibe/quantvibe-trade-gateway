@@ -335,6 +335,12 @@ impl BrokerPlugin for PaperSimPlugin {
                     "PaperSim does not support extended_hours on options orders".to_string(),
                 ));
             }
+            if request.order_class != gateway_core::OrderClass::Simple {
+                return Err(GatewayError::Validation(format!(
+                    "PaperSim order_class={} does not support extended_hours=true",
+                    request.order_class.as_str()
+                )));
+            }
             if request.order_type != OrderType::Limit || request.time_in_force != TimeInForce::Day {
                 return Err(GatewayError::Validation(
                     "PaperSim extended_hours orders require order_type=limit and time_in_force=day"
