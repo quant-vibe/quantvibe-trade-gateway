@@ -16,7 +16,7 @@ use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use gateway_core::proto::{
     decode_proto, encode_proto, PluginRpcRequest, PluginRpcRequestPayload, PluginRpcResponse,
@@ -1022,6 +1022,7 @@ struct CredentialStatusQuery {
 
 #[derive(Debug, Deserialize)]
 struct KillSwitchRequest {
+    #[serde(alias = "active")]
     enabled: bool,
     #[serde(default)]
     reason: String,
@@ -1433,6 +1434,30 @@ async fn list_orders(
                 &json!({ "orders": orders }),
             )
         }
+        Err(e) => error_response(&state, &headers, e),
+    }
+}
+
+async fn get_order(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<PluginQuery>,
+) -> Response {
+    let plugin = match state.registry.resolve(q.plugin.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return error_response(&state, &headers, e),
+    };
+    match plugin.get_order(&id).await {
+        Ok(Some(order)) => {
+            let proto = ProtoOrder::from(order.clone());
+            negotiated_ok(&headers, StatusCode::OK, &proto, &order)
+        }
+        Ok(None) => error_response(
+            &state,
+            &headers,
+            GatewayError::NotFound(format!("order {id:?} not found")),
+        ),
         Err(e) => error_response(&state, &headers, e),
     }
 }
@@ -2212,7 +2237,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         )
         .route(
             "/v1/orders/{id}",
-            delete(cancel_order).patch(replace_order),
+            get(get_order).delete(cancel_order).patch(replace_order),
         )
         .route("/v1/fills", get(list_fills))
         .route("/v1/assets/{symbol}", get(get_asset))

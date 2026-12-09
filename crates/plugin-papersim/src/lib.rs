@@ -10,11 +10,11 @@ use gateway_core::types::mask_account_label;
 use gateway_core::{
     canonicalize_symbol, evaluate_us_market_clock, is_occ_option_symbol, to_dot_share_class_symbol,
     Account, Asset, AssetClass, ExecutionEnvironment, Fill, FillFilter, FixedDecimal, GatewayError,
-    HealthStatus, MarketClock, Order, OrderFilter, OrderRequest, OrderSide, OrderStatus, OrderType,
-    PluginCapabilities, Position, ReplaceOrderRequest, ScheduleMode, TimeInForce,
+    HealthStatus, LiveQuote, MarketClock, Order, OrderFilter, OrderRequest, OrderSide, OrderStatus,
+    OrderType, PluginCapabilities, Position, ReplaceOrderRequest, ScheduleMode, TimeInForce,
 };
 use gateway_plugin_sdk::{BrokerPlugin, PluginMetadata, PluginTransport, PLUGIN_PROTOCOL_VERSION};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -765,6 +765,43 @@ impl BrokerPlugin for PaperSimPlugin {
         Ok(replacement)
     }
 
+    async fn get_latest_quotes(&self, symbols: &[String]) -> Result<Vec<LiveQuote>, GatewayError> {
+        let st = self.state.lock().await;
+        let ts = st.clock_override.unwrap_or_else(Utc::now).to_rfc3339();
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for raw in symbols {
+            let canon = canonicalize_symbol(raw);
+            if canon.is_empty() || !seen.insert(canon.clone()) {
+                continue;
+            }
+            let price = st
+                .mark_prices
+                .get(&canon)
+                .copied()
+                .or_else(|| st.positions.get(&canon).map(|p| p.current_price));
+            if let Some(px) = price.filter(|p| p.is_positive()) {
+                out.push(LiveQuote {
+                    symbol: canon,
+                    bid_price: Some(px),
+                    ask_price: Some(px),
+                    last_price: Some(px),
+                    timestamp_utc: Some(ts.clone()),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_order(&self, order_id: &str) -> Result<Option<Order>, GatewayError> {
+        let target = order_id.trim();
+        if target.is_empty() {
+            return Ok(None);
+        }
+        let st = self.state.lock().await;
+        Ok(st.orders.get(target).cloned())
+    }
+
     async fn get_order_by_client_id(
         &self,
         client_order_id: &str,
@@ -775,5 +812,80 @@ impl BrokerPlugin for PaperSimPlugin {
             .get(client_order_id)
             .and_then(|id| st.orders.get(id))
             .cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn get_latest_quotes_returns_seeded_and_updated_marks_with_share_class_canonicalization() {
+        let sim = PaperSimPlugin::default();
+        let fixed_ts = chrono::DateTime::parse_from_rfc3339("2026-04-15T14:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        sim.set_clock_utc(Some(fixed_ts)).await;
+        sim.set_mark_price("BRK.B", FixedDecimal::from_str_exact("462.50").unwrap())
+            .await;
+
+        let quotes = sim
+            .get_latest_quotes(&[
+                "spy".to_string(),
+                "BRK.B".to_string(),
+                "BRK-B".to_string(),
+                "UNKNOWN_TICKER".to_string(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(quotes.len(), 2);
+        assert_eq!(quotes[0].symbol, "SPY");
+        assert_eq!(
+            quotes[0].last_price,
+            Some(FixedDecimal::from_str_exact("580.00").unwrap())
+        );
+        assert_eq!(quotes[0].bid_price, quotes[0].last_price);
+        assert_eq!(quotes[0].ask_price, quotes[0].last_price);
+        assert_eq!(
+            quotes[0].timestamp_utc.as_deref(),
+            Some("2026-04-15T14:30:00+00:00")
+        );
+
+        assert_eq!(quotes[1].symbol, "BRK-B");
+        assert_eq!(
+            quotes[1].last_price,
+            Some(FixedDecimal::from_str_exact("462.50").unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn get_order_returns_single_order_by_id_and_none_for_missing() {
+        let sim = PaperSimPlugin::default();
+        let req = OrderRequest {
+            plugin_id: None,
+            symbol: "AAPL".to_string(),
+            asset_class: Some(AssetClass::UsEquity),
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Day,
+            qty: Some(FixedDecimal::from_i64(2).unwrap()),
+            notional: None,
+            limit_price: Some(FixedDecimal::from_str_exact("200.00").unwrap()),
+            stop_price: None,
+            trail_percent: None,
+            trail_price: None,
+            extended_hours: false,
+            client_order_id: "cid-papersim-get-order-1".to_string(),
+            order_class: gateway_core::OrderClass::Simple,
+            take_profit: None,
+            stop_loss: None,
+            position_intent: None,
+            reference_price: None,
+            extra: BTreeMap::new(),
+        };
+        let submitted = sim.submit_order(&req).await.unwrap();
+        let fetched = sim.get_order(&submitted.id).await.unwrap();
+        assert_eq!(fetched.as_ref().map(|o| o.id.as_str()), Some(submitted.id.as_str()));
+        assert!(sim.get_order("sim-does-not-exist").await.unwrap().is_none());
     }
 }

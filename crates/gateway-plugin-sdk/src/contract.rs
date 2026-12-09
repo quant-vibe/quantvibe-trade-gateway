@@ -380,6 +380,24 @@ pub trait BrokerPlugin: Send + Sync {
         request: &ReplaceOrderRequest,
     ) -> Result<Order, GatewayError>;
 
+    /// Look up an existing order by broker order ID (`GET /v1/orders/{id}`, `Ok(None)` if not found).
+    /// Default implementation scans `list_orders(status="all")` so plugins without a dedicated
+    /// single-order lookup endpoint stay compliant without returning `405`.
+    async fn get_order(&self, order_id: &str) -> Result<Option<Order>, GatewayError> {
+        let target = order_id.trim();
+        if target.is_empty() {
+            return Ok(None);
+        }
+        let orders = self
+            .list_orders(&OrderFilter {
+                status: Some("all".to_string()),
+                limit: None,
+                symbols: Vec::new(),
+            })
+            .await?;
+        Ok(orders.into_iter().find(|o| o.id.trim() == target))
+    }
+
     /// Look up an existing order by idempotent `client_order_id` (`Ok(None)` if not found).
     async fn get_order_by_client_id(
         &self,

@@ -49,7 +49,7 @@ FROM gcr.io/distroless/cc-debian12:nonroot
 
 ENV MALLOC_ARENA_MAX=2 \
     HOME=/var/lib/quantvibe-gateway \
-    QUANT_GATEWAY_BIND=127.0.0.1:8787 \
+    QUANT_GATEWAY_BIND=127.0.0.1:8788 \
     QUANT_GATEWAY_ENVIRONMENT=paper \
     QUANT_GATEWAY_DEFAULT_PLUGIN=papersim \
     QUANT_GATEWAY_VAULT_DIR=/var/lib/quantvibe-gateway/vault \
@@ -64,7 +64,7 @@ COPY --from=builder /out/usr/local/bin/quantvibe-trade-gateway /usr/local/bin/qu
 COPY --from=builder --chown=1000:1000 /out/var/lib/quantvibe-gateway /var/lib/quantvibe-gateway
 
 USER 1000:1000
-EXPOSE 8787
+EXPOSE 8788
 
 ENTRYPOINT ["/usr/local/bin/quantvibe-trade-gateway"]
 CMD ["serve"]
