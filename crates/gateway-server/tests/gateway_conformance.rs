@@ -13,7 +13,7 @@ use gateway_core::proto::{
     decode_proto, encode_proto, DecimalValue, PluginRpcRequest, PluginRpcRequestPayload,
     PluginRpcResponse, PluginRpcResponsePayload, ProtoAccount, ProtoAsset, ProtoEmpty,
     ProtoListPositionsResponse, ProtoMarketClock, ProtoOrder, ProtoOrderSide, ProtoOrderType,
-    ProtoSubmitOrderRequest, ProtoTimeInForce, CONTENT_TYPE_PROTOBUF,
+    ProtoQuotesResponse, ProtoSubmitOrderRequest, ProtoTimeInForce, CONTENT_TYPE_PROTOBUF,
 };
 use gateway_core::{
     ExecutionEnvironment, FixedDecimal, LiveSafetyLocks, PluginCapabilities, SecretString,
@@ -574,4 +574,129 @@ async fn external_stdio_protobuf_and_http_protobuf_cloudflare_plugins_work_end_t
         assert_eq!(positions["positions"][0]["symbol"], "BRK-B");
         assert_eq!(positions["positions"][0]["qty"], "3");
     }
+}
+
+#[tokio::test]
+async fn papersim_quotes_get_order_by_id_and_kill_switch_active_alias() {
+    let dir = tempdir().unwrap();
+    let papersim = Arc::new(PaperSimPlugin::new(FixedDecimal::from_i64(100_000).unwrap()));
+    let registry = PluginRegistry::new("papersim");
+    registry.register(papersim).unwrap();
+
+    let mut cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
+    cfg.auth_token = Some(SecretString::new("super-secure-gateway-token-interop-1"));
+    let state = GatewayState::new(cfg, registry).unwrap();
+
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let tok = "super-secure-gateway-token-interop-1";
+
+    // 1. BUG-C2: GET /v1/quotes/latest returns PaperSim seeded marks in JSON and Protobuf.
+    let quotes_json: Value = http
+        .get(format!("{base}/v1/quotes/latest?symbols=SPY,BRK.B,UNKNOWN"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(quotes_json["quotes"]["SPY"]["last_price"], "580");
+    assert_eq!(quotes_json["quotes"]["BRK-B"]["last_price"], "450");
+    assert!(quotes_json["quotes"].get("UNKNOWN").is_none());
+
+    let quotes_pb_resp = http
+        .get(format!("{base}/v1/quotes/latest?symbols=SPY,BRK.B"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(quotes_pb_resp.status(), 200);
+    let quotes_pb: ProtoQuotesResponse =
+        decode_proto(&quotes_pb_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(quotes_pb.quotes.len(), 2);
+
+    // 2. BUG-C4: GET /v1/orders/{id} returns 200 JSON + Protobuf for an existing order and 404 for unknown.
+    let submit = http
+        .post(format!("{base}/v1/orders"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .json(&json!({
+            "symbol": "AAPL",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "bracket",
+            "time_in_force": "gtc",
+            "qty": "1",
+            "limit_price": "200.00",
+            "take_profit": { "limit_price": "240.00" },
+            "stop_loss": { "stop_price": "185.00" },
+            "client_order_id": "cid-get-order-interop-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit.status(), 201);
+    let created: Value = submit.json().await.unwrap();
+    let order_id = created["id"].as_str().unwrap();
+
+    let fetched_json = http
+        .get(format!("{base}/v1/orders/{order_id}"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetched_json.status(), 200);
+    let fetched_body: Value = fetched_json.json().await.unwrap();
+    assert_eq!(fetched_body["id"], order_id);
+    assert_eq!(fetched_body["client_order_id"], "cid-get-order-interop-1");
+
+    let fetched_pb = http
+        .get(format!("{base}/v1/orders/{order_id}"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("Accept", CONTENT_TYPE_PROTOBUF)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetched_pb.status(), 200);
+    let order_pb: ProtoOrder = decode_proto(&fetched_pb.bytes().await.unwrap()).unwrap();
+    assert_eq!(order_pb.id, order_id);
+
+    let missing_resp = http
+        .get(format!("{base}/v1/orders/sim-missing-id-999"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), 404);
+
+    // 3. BUG-C1: POST /v1/kill-switch accepts canonical `enabled` AND backwards-compatible `active` alias.
+    let ks_alias_on = http
+        .post(format!("{base}/v1/kill-switch"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .json(&json!({ "active": true, "reason": "legacy active alias" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ks_alias_on.status(), 200);
+    let ks_on_body: Value = ks_alias_on.json().await.unwrap();
+    assert_eq!(ks_on_body["enabled"], true);
+    assert_eq!(ks_on_body["reason"], "legacy active alias");
+
+    let ks_canonical_off = http
+        .post(format!("{base}/v1/kill-switch"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .json(&json!({ "enabled": false, "reason": "canonical clear" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ks_canonical_off.status(), 200);
+    let ks_off_body: Value = ks_canonical_off.json().await.unwrap();
+    assert_eq!(ks_off_body["enabled"], false);
 }

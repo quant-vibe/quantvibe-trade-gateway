@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-test-clippy:
+    name: Rust Workspace Tests & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run workspace unit and conformance tests
+        run: cargo test --workspace --locked -j 4
+
+      - name: Run Clippy with warnings denied
+        run: cargo clippy --workspace --all-targets --locked -j 4 -- -D warnings
+
+  hygiene:
+    name: Isolation, Secret Hygiene & Confidentiality
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify isolation, secret hygiene, and confidentiality
+        run: |
+          set -euo pipefail
+          # Reject external relative path dependencies escaping the repository root
+          if grep -rnE 'path\s*=\s*"\.\.' Cargo.toml; then
+            echo "ERROR: External path dependency detected in root Cargo.toml"
+            exit 1
+          fi
+          if grep -rnE 'path\s*=\s*"\.\./\.\.' crates/*/Cargo.toml; then
+            echo "ERROR: External path dependency escaping workspace detected in crates/*/Cargo.toml"
+            exit 1
+          fi
+          # Reject accidental committed credentials in docs, Dockerfiles, and example configs
+          if grep -rnE '(sk-proj-[A-Za-z0-9_-]{20,}|qv_live_[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' Dockerfile docker-compose.yml .env.example README.md deploy/; then
+            echo "ERROR: Potential committed secret detected"
+            exit 1
+          fi
+          # Optional organization confidentiality regex configured via repository/org variables
+          if [ -n "${FORBIDDEN_TERMS_REGEX:-}" ]; then
+            if grep -rniE "${FORBIDDEN_TERMS_REGEX}" --exclude-dir=.git --exclude-dir=target .; then
+              echo "ERROR: Forbidden vendor/internal reference detected"
+              exit 1
+            fi
+          fi
+        env:
+          FORBIDDEN_TERMS_REGEX: ${{ vars.FORBIDDEN_TERMS_REGEX }}
+
+  pr-checks:
+    name: pr-checks
+    needs: [rust-test-clippy, hygiene]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce all required PR checks passed
+        run: |
+          set -euo pipefail
+          for pair in \
+            "rust-test-clippy:${{ needs.rust-test-clippy.result }}" \
+            "hygiene:${{ needs.hygiene.result }}"
+          do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "${res}" != "success" ]; then
+              echo "ERROR: Required upstream check '${job}' did not succeed (result=${res})"
+              exit 1
+            fi
+          done
+          echo "All required PR checks passed."

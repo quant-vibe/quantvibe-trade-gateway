@@ -34,8 +34,8 @@ struct Cli {
 enum Commands {
     /// Start the HTTP JSON trade API gateway server.
     Serve {
-        /// Loopback bind address (`127.0.0.1:8787` by default; non-loopback requires `--allow-non-loopback`).
-        #[arg(long, env = "QUANT_GATEWAY_BIND", default_value = "127.0.0.1:8787")]
+        /// Loopback bind address (`127.0.0.1:8788` by default, avoiding `quant-agent` UI on 8787; non-loopback requires `--allow-non-loopback`).
+        #[arg(long, env = "QUANT_GATEWAY_BIND", default_value = "127.0.0.1:8788")]
         bind: String,
 
         /// Explicitly permit binding to a non-loopback network interface (requires auth token).
@@ -85,6 +85,25 @@ fn non_empty_env(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+fn resolve_gateway_auth_token_from_lookup<F>(lookup: F) -> Option<SecretString>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    for key in [
+        "TRADE_GATEWAY_AUTH_TOKEN",
+        "QUANT_GATEWAY_AUTH_TOKEN",
+        "TRADE_GATEWAY_TOKEN",
+    ] {
+        if let Some(val) = lookup(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(SecretString::new(trimmed.to_string()));
+            }
+        }
+    }
+    None
+}
+
 fn read_live_locks_from_env() -> LiveSafetyLocks {
     LiveSafetyLocks {
         allow_live_execution: non_empty_env("QUANT_ALLOW_LIVE_EXECUTION").as_deref() == Some("1"),
@@ -107,7 +126,7 @@ fn validate_bind_addr(raw: &str, allow_non_loopback: bool, has_auth_token: bool)
         }
             if !has_auth_token {
                 return Err(
-                    "refusing non-loopback bind without TRADE_GATEWAY_AUTH_TOKEN or QUANT_GATEWAY_AUTH_TOKEN (>= 16 chars)"
+                    "refusing non-loopback bind without TRADE_GATEWAY_AUTH_TOKEN, QUANT_GATEWAY_AUTH_TOKEN, or TRADE_GATEWAY_TOKEN (>= 16 chars)"
                         .to_string(),
                 );
             }
@@ -192,12 +211,10 @@ async fn main() {
                 std::process::exit(2);
             }
 
-            let auth_token = non_empty_env("TRADE_GATEWAY_AUTH_TOKEN")
-                .or_else(|| non_empty_env("QUANT_GATEWAY_AUTH_TOKEN"))
-                .map(SecretString::new);
+            let auth_token = resolve_gateway_auth_token_from_lookup(non_empty_env);
             if let Some(ref tok) = auth_token {
                 if tok.len() < 16 {
-                    eprintln!("TRADE_GATEWAY_AUTH_TOKEN / QUANT_GATEWAY_AUTH_TOKEN must be at least 16 characters");
+                    eprintln!("TRADE_GATEWAY_AUTH_TOKEN / QUANT_GATEWAY_AUTH_TOKEN / TRADE_GATEWAY_TOKEN must be at least 16 characters");
                     std::process::exit(2);
                 }
             }
@@ -514,4 +531,50 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     info!("Received shutdown signal; draining active gateway connections gracefully");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn resolves_gateway_auth_token_with_fallback_aliases() {
+        let mut env_map = HashMap::new();
+        env_map.insert("TRADE_GATEWAY_TOKEN", "fallback_token_1234567890".to_string());
+        let resolved = resolve_gateway_auth_token_from_lookup(|k| env_map.get(k).cloned());
+        assert_eq!(
+            resolved.as_ref().map(|s| s.expose_secret()),
+            Some("fallback_token_1234567890")
+        );
+
+        env_map.insert(
+            "QUANT_GATEWAY_AUTH_TOKEN",
+            "quant_alias_token_1234567890".to_string(),
+        );
+        let resolved = resolve_gateway_auth_token_from_lookup(|k| env_map.get(k).cloned());
+        assert_eq!(
+            resolved.as_ref().map(|s| s.expose_secret()),
+            Some("quant_alias_token_1234567890")
+        );
+
+        env_map.insert(
+            "TRADE_GATEWAY_AUTH_TOKEN",
+            "primary_auth_token_1234567890".to_string(),
+        );
+        let resolved = resolve_gateway_auth_token_from_lookup(|k| env_map.get(k).cloned());
+        assert_eq!(
+            resolved.as_ref().map(|s| s.expose_secret()),
+            Some("primary_auth_token_1234567890")
+        );
+    }
+
+    #[test]
+    fn cli_default_serve_bind_uses_port_8788() {
+        let parsed = Cli::try_parse_from(["quantvibe-trade-gateway", "serve"]).unwrap();
+        match parsed.command {
+            Commands::Serve { bind, .. } => assert_eq!(bind, "127.0.0.1:8788"),
+            other => panic!("expected Serve subcommand, got {other:?}"),
+        }
+    }
 }
