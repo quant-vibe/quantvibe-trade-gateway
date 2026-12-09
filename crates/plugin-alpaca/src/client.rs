@@ -579,10 +579,9 @@ impl BrokerPlugin for AlpacaPlugin {
         let base = self.base_url.trim_end_matches('/');
         let ws_url = if let Some(rest) = base.strip_prefix("https://") {
             format!("wss://{rest}/stream")
-        } else if let Some(rest) = base.strip_prefix("http://") {
-            format!("ws://{rest}/stream")
         } else {
-            return None;
+            let rest = base.strip_prefix("http://")?;
+            format!("ws://{rest}/stream")
         };
         Some(TradeUpdatesStreamSpec::Alpaca {
             plugin_id: self.config.plugin_id.clone(),
