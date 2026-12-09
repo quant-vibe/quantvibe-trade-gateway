@@ -123,6 +123,12 @@ pub fn validate_alpaca_broker_order(
     }
 
     if request.extended_hours {
+        if request.order_class != OrderClass::Simple {
+            return Err(GatewayError::Validation(format!(
+                "Alpaca order_class={} does not support extended_hours=true",
+                request.order_class.as_str()
+            )));
+        }
         if request.order_type != OrderType::Limit || request.time_in_force != TimeInForce::Day {
             return Err(GatewayError::Validation(
                 "Alpaca extended_hours orders require order_type=limit and time_in_force=day"
@@ -911,5 +917,58 @@ mod tests {
         assert_eq!(clock.schedule_mode, "23_5");
         assert_eq!(clock.next_open_utc, "2026-12-07T14:30:00Z");
         assert_eq!(clock.next_close_utc, "2026-12-07T21:00:00Z");
+    }
+
+    #[test]
+    fn alpaca_validate_order_rejects_oto_and_oco_with_extended_hours() {
+        let acct = Account {
+            plugin_id: "alpaca".to_string(),
+            account_id: "PA1".to_string(),
+            account_label: "***PA1".to_string(),
+            environment: gateway_core::ExecutionEnvironment::Paper,
+            currency: "USD".to_string(),
+            cash: FixedDecimal::from_i64(10_000).unwrap(),
+            buying_power: FixedDecimal::from_i64(10_000).unwrap(),
+            equity: FixedDecimal::from_i64(10_000).unwrap(),
+            non_marginable_buying_power: Some(FixedDecimal::from_i64(10_000).unwrap()),
+            last_equity: Some(FixedDecimal::from_i64(10_000).unwrap()),
+            options_trading_level: 2,
+            shorting_enabled: true,
+            status: "ACTIVE".to_string(),
+            pattern_day_trader: false,
+            daytrade_count: 0,
+            trading_blocked: false,
+            account_blocked: false,
+            trade_suspended_by_user: false,
+        };
+        for cls in [OrderClass::Oto, OrderClass::Oco] {
+            let req = OrderRequest {
+                plugin_id: None,
+                symbol: "AAPL".to_string(),
+                asset_class: Some(AssetClass::UsEquity),
+                side: OrderSide::Sell,
+                order_type: OrderType::Limit,
+                order_class: cls,
+                time_in_force: TimeInForce::Day,
+                qty: Some(FixedDecimal::from_i64(5).unwrap()),
+                notional: None,
+                limit_price: Some(FixedDecimal::from_i64(210).unwrap()),
+                stop_price: None,
+                trail_percent: None,
+                trail_price: None,
+                extended_hours: true,
+                client_order_id: format!("ext-{}-1", cls.as_str()),
+                position_intent: Some(PositionIntent::SellToClose),
+                take_profit: None,
+                stop_loss: None,
+                reference_price: Some(FixedDecimal::from_i64(200).unwrap()),
+                extra: std::collections::BTreeMap::new(),
+            };
+            let err = validate_alpaca_broker_order(&req, &acct, None).unwrap_err();
+            assert!(
+                err.to_string().contains("extended_hours=true"),
+                "expected extended_hours rejection for {cls:?}, got {err}"
+            );
+        }
     }
 }

@@ -1004,12 +1004,43 @@ pub async fn arm_or_upsize_exit_for_plan(
                 live_pos.is_some_and(|p| p.current_price.is_positive() && p.current_price <= sl)
             });
         if needs_software_stop {
+            let stop_limit_preview = plan
+                .stop_loss_limit_price
+                .or_else(|| live_pos.map(|p| p.current_price).filter(|p| p.is_positive()));
+            let clock_opt = plugin.get_clock().await.ok();
+            let mut use_extended_hours_stop = false;
             let market_allows_stop = if plan.asset_class == AssetClass::UsOption {
-                plugin
-                    .get_clock()
-                    .await
-                    .map(|c| c.can_trade_options && c.is_open)
-                    .unwrap_or(false)
+                clock_opt
+                    .as_ref()
+                    .is_some_and(|c| c.can_trade_options && c.is_open)
+            } else if let Some(ref clock) = clock_opt {
+                if clock.is_open {
+                    true
+                } else if clock.is_extended_hours {
+                    let allow_ext = state.current_risk_policy().allow_extended_hours
+                        && plugin.metadata().capabilities.supports_extended_hours;
+                    let whole_qty =
+                        target_exit_qty.is_whole_integer() && target_exit_qty >= FixedDecimal::ONE;
+                    let overnight_ok =
+                        if clock.session_phase.trim().eq_ignore_ascii_case("overnight") {
+                            plugin
+                                .get_asset(&plan.symbol)
+                                .await
+                                .map(|a| a.overnight_tradable)
+                                .unwrap_or(false)
+                        } else {
+                            true
+                        };
+                    if allow_ext && whole_qty && stop_limit_preview.is_some() && overnight_ok {
+                        use_extended_hours_stop = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    // Closed / maintenance break: defer instead of canceling resting TP for a blocked stop.
+                    false
+                }
             } else {
                 true
             };
@@ -1063,6 +1094,10 @@ pub async fn arm_or_upsize_exit_for_plan(
                 let stop_limit_px = plan
                     .stop_loss_limit_price
                     .or_else(|| live_pos.map(|p| p.current_price).filter(|p| p.is_positive()));
+                let effective_ext = use_extended_hours_stop
+                    && stop_limit_px.is_some()
+                    && stop_qty.is_whole_integer()
+                    && stop_qty >= FixedDecimal::ONE;
                 let stop_req = OrderRequest {
                     plugin_id: Some(plan.plugin_id.clone()),
                     symbol: plan.symbol.clone(),
@@ -1081,7 +1116,7 @@ pub async fn arm_or_upsize_exit_for_plan(
                     stop_price: None,
                     trail_percent: None,
                     trail_price: None,
-                    extended_hours: false,
+                    extended_hours: effective_ext,
                     client_order_id: stop_cid,
                     position_intent: Some(PositionIntent::SellToClose),
                     take_profit: None,
