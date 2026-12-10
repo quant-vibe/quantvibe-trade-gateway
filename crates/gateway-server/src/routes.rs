@@ -502,8 +502,10 @@ async fn submit_order_checked_locked(
             .await
         {
             Ok(fills) => fills,
-            Err(e) if effective_policy.wash_sale_policy == WashSalePolicy::Block => return Err(e),
-            Err(_) => Vec::new(),
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to load fills for advisory wash-sale guideline; proceeding with submit");
+                Vec::new()
+            }
         };
         state.active_wash_sale_cooldowns(&fills).await
     } else {
@@ -865,8 +867,10 @@ async fn replace_order_checked(
             .await
         {
             Ok(fills) => fills,
-            Err(e) if replace_policy.wash_sale_policy == WashSalePolicy::Block => return Err(e),
-            Err(_) => Vec::new(),
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to load fills for advisory wash-sale guideline; proceeding with replace");
+                Vec::new()
+            }
         };
         state.active_wash_sale_cooldowns(&fills).await
     } else {

@@ -578,7 +578,7 @@ async fn irs_30_day_wash_sale_guard_block_warn_off_call_equivalence_and_wipe_rec
         .json()
         .await
         .unwrap();
-    assert_eq!(prefs_json["wash_sale_policy"], "block");
+    assert_eq!(prefs_json["wash_sale_policy"], "warn");
 
     // GET /v1/wash-sales reports NVDA cooldown only (NOT profitable AAPL, NOT 32d-old AMD)
     let ws_json: Value = http
@@ -589,13 +589,24 @@ async fn irs_30_day_wash_sale_guard_block_warn_off_call_equivalence_and_wipe_rec
         .json()
         .await
         .unwrap();
-    assert_eq!(ws_json["wash_sale_policy"], "block");
+    assert_eq!(ws_json["wash_sale_policy"], "warn");
     let cooldowns = ws_json["cooldowns"].as_array().unwrap();
     assert_eq!(cooldowns.len(), 1);
     assert_eq!(cooldowns[0]["symbol"], "NVDA");
     let expected_unlock = cooldowns[0]["safe_reentry_date"].as_str().unwrap().to_string();
 
-    // A. Opening BUY NVDA at T+10 -> BLOCKED (`WASH_SALE_COOLDOWN_ACTIVE` with safe_reentry_date!)
+    // A. Opening BUY NVDA at T+10 -> ALLOWED as advisory guideline (`WASH_SALE_COOLDOWN_WARN`)!
+    let mut legacy_block_prefs = prefs_json.clone();
+    legacy_block_prefs["wash_sale_policy"] = json!("block");
+    assert_eq!(
+        http.put(format!("{base}/v1/preferences"))
+            .json(&legacy_block_prefs)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
     let r_nvda = http
         .post(format!("{base}/v1/orders"))
         .json(&json!({
@@ -611,12 +622,10 @@ async fn irs_30_day_wash_sale_guard_block_warn_off_call_equivalence_and_wipe_rec
         .send()
         .await
         .unwrap();
-    assert_eq!(r_nvda.status(), 422);
-    let txt_nvda = r_nvda.text().await.unwrap();
-    assert!(txt_nvda.contains("WASH_SALE_COOLDOWN_ACTIVE"));
-    assert!(txt_nvda.contains(&expected_unlock));
+    assert_eq!(r_nvda.status(), 201);
+    let _ = expected_unlock;
 
-    // B. Opening BUY_TO_OPEN NVDA CALL option at T+10 -> BLOCKED (underlying <-> call equivalence!)
+    // B. Opening BUY_TO_OPEN NVDA CALL option at T+10 -> ALLOWED as advisory guideline even under legacy `block`!
     let r_call = http
         .post(format!("{base}/v1/orders"))
         .json(&json!({
@@ -634,8 +643,7 @@ async fn irs_30_day_wash_sale_guard_block_warn_off_call_equivalence_and_wipe_rec
         .send()
         .await
         .unwrap();
-    assert_eq!(r_call.status(), 422);
-    assert!(r_call.text().await.unwrap().contains("WASH_SALE_COOLDOWN_ACTIVE"));
+    assert_eq!(r_call.status(), 201);
 
     // C. Profitable AAPL close -> BUY AAPL ALLOWED!
     let r_aapl = http
@@ -757,10 +765,20 @@ async fn irs_30_day_wash_sale_guard_block_warn_off_call_equivalence_and_wipe_rec
     handle.abort();
 
     // I. Wipe local vault dir completely (simulating DB wipe / pod loss) and reboot gateway ->
-    //    default `block` MUST STILL reconstruct the 30-day NVDA loss directly from broker `list_fills`!
+    //    default `warn` still reconstructs the 30-day NVDA advisory cooldown from broker `list_fills` without blocking orders.
     let fresh_dir = tempdir().unwrap();
     let (base2, _state2, handle2) =
         spawn_test_gateway(fresh_dir.path().to_path_buf(), broker, false).await;
+    let ws_after_wipe: Value = http
+        .get(format!("{base2}/v1/wash-sales"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_after_wipe["wash_sale_policy"], "warn");
+    assert_eq!(ws_after_wipe["cooldowns"].as_array().unwrap().len(), 1);
     let r_after_wipe = http
         .post(format!("{base2}/v1/orders"))
         .json(&json!({
@@ -771,17 +789,12 @@ async fn irs_30_day_wash_sale_guard_block_warn_off_call_equivalence_and_wipe_rec
             "time_in_force": "day",
             "qty": "2",
             "limit_price": "132.00",
-            "client_order_id": "ws-after-wipe-still-blocked"
+            "client_order_id": "ws-after-wipe-advisory-allowed"
         }))
         .send()
         .await
         .unwrap();
-    assert_eq!(r_after_wipe.status(), 422);
-    assert!(r_after_wipe
-        .text()
-        .await
-        .unwrap()
-        .contains("WASH_SALE_COOLDOWN_ACTIVE"));
+    assert_eq!(r_after_wipe.status(), 201);
     handle2.abort();
 }
 
@@ -928,7 +941,7 @@ fn corrupt_preferences_and_approvals_quarantine_without_crash_and_ws_uses_cumula
     registry.register(GuardMockBroker::new()).unwrap();
     let cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
     let state = GatewayState::new(cfg, registry).expect("corrupt JSON files must quarantine, never crash-loop");
-    assert_eq!(state.current_preferences().wash_sale_policy, WashSalePolicy::Block);
+    assert_eq!(state.current_preferences().wash_sale_policy, WashSalePolicy::Warn);
     let alerts = state.list_alerts(10);
     assert!(alerts
         .iter()
@@ -1060,7 +1073,7 @@ async fn cross_symbol_cap_error_propagation_and_open_order_replace_guards() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r_fill_err.status().as_u16(), 503);
+    assert_eq!(r_fill_err.status().as_u16(), 201);
     broker.state.lock().unwrap().fail_list_fills = false;
 
     // 4. get_order_by_client_id transient error propagates instead of blindly submitting.

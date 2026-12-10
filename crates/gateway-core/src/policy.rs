@@ -176,7 +176,7 @@ impl Default for RiskPolicyConfig {
             require_approval: false,
             approval_threshold_usd: None,
             require_bracket_on_entry: true,
-            wash_sale_policy: WashSalePolicy::Block,
+            wash_sale_policy: WashSalePolicy::Warn,
             target_invested_cap_usd: None,
         }
     }
@@ -959,25 +959,12 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
             .find(|c| wash_sale_matches_order(&canonical_symbol, &asset_class, c))
         {
             match ctx.config.wash_sale_policy {
-                WashSalePolicy::Block => {
-                    record(
-                        "WASH_SALE_COOLDOWN_ACTIVE",
-                        false,
-                        format!(
-                            "opening BUY on {canonical_symbol} blocked by 30-day IRS wash-sale guard (realized loss {} on {} closed {}; safe re-entry date: {})",
-                            cooldown.realized_loss,
-                            cooldown.symbol,
-                            cooldown.loss_date_et,
-                            cooldown.safe_reentry_date
-                        ),
-                    );
-                }
-                WashSalePolicy::Warn => {
+                WashSalePolicy::Block | WashSalePolicy::Warn => {
                     record(
                         "WASH_SALE_COOLDOWN_WARN",
                         true,
                         format!(
-                            "warning: opening BUY on {canonical_symbol} falls inside 30-day IRS wash-sale window (realized loss {} on {} closed {}; safe re-entry date: {})",
+                            "guideline: opening BUY on {canonical_symbol} falls inside 30-day IRS wash-sale window (realized loss {} on {} closed {}; safe re-entry date: {}) — loss defers to cost basis; order allowed",
                             cooldown.realized_loss,
                             cooldown.symbol,
                             cooldown.loss_date_et,

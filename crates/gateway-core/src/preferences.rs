@@ -98,7 +98,7 @@ impl Default for UserTradingPreferences {
             require_approval: false,
             approval_threshold_usd: None,
             require_bracket_on_entry: true,
-            wash_sale_policy: WashSalePolicy::Block,
+            wash_sale_policy: WashSalePolicy::Warn,
             target_invested_cap_usd: None,
             updated_at_utc: String::new(),
         }

@@ -19,19 +19,21 @@ use std::collections::{BTreeMap, VecDeque};
 /// Day 0 = sale date; Days 1..=30 = wash-sale window; Day 31 = first safe re-entry date.
 pub const IRS_WASH_SALE_WINDOW_DAYS: i64 = 30;
 
-/// Enforcement mode for IRS 30-day wash-sale realized-loss protection.
+/// Advisory mode for IRS 30-day wash-sale realized-loss tracking.
 ///
-/// Defaults to [`WashSalePolicy::Block`] fail-closed so taxable accounts never trigger accidental
-/// IRS Section 1091 wash-sale disallowances unless explicitly switched to `warn` (or `off` for tests).
+/// The IRS Section 1091 30-day wash-sale rule is treated strictly as a non-blocking tax-deferral
+/// guideline (`Warn` default | `Off`; legacy `Block` values remain accepted for wire compatibility
+/// and emit an advisory warning pass instead of rejecting orders). The separate opposite-side
+/// wash-trade (self-trade) cross guard stays always-ON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WashSalePolicy {
-    /// Reject opening `BUY` / `BUY_TO_OPEN` orders for 30 calendar days after a realized loss.
-    #[default]
+    /// Legacy wire value; accepted for backwards config compatibility and evaluated as advisory `Warn`.
     Block,
-    /// Allow orders while surfacing active 30-day cooldowns prominently in the AI prompt.
+    /// Allow orders while surfacing active 30-day cooldowns as a non-blocking advisory guideline.
+    #[default]
     Warn,
-    /// Disabled (opt-out / unit tests only).
+    /// Disabled (do not evaluate advisory wash-sale cooldown guidelines).
     Off,
 }
 
@@ -529,8 +531,8 @@ mod tests {
     }
 
     #[test]
-    fn wash_sale_policy_defaults_to_block_and_strictness_clamps() {
-        assert_eq!(WashSalePolicy::default(), WashSalePolicy::Block);
+    fn wash_sale_policy_defaults_to_warn_and_strictness_orders() {
+        assert_eq!(WashSalePolicy::default(), WashSalePolicy::Warn);
         assert_eq!(
             WashSalePolicy::Warn.stricter(WashSalePolicy::Block),
             WashSalePolicy::Block
