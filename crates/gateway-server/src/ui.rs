@@ -220,7 +220,7 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <input id="pref-approval-threshold" type="text" placeholder="e.g. 5000" class="num">
         </div>
         <div class="field">
-          <label for="pref-target-invested-cap">Target Invested Cap USD (optional, permanent)</label>
+          <label for="pref-target-invested-cap">Investment Cap (USD) — optional, permanent</label>
           <input id="pref-target-invested-cap" type="number" inputmode="decimal" min="0" step="0.01" placeholder="Uncapped" class="num">
         </div>
         <div class="field">
