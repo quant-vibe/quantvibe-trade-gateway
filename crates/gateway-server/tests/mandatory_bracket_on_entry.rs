@@ -3,7 +3,7 @@
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use gateway_core::proto::{
     decode_proto, encode_proto, DecimalValue, ProtoOrder, ProtoOrderClass, ProtoOrderSide,
@@ -100,8 +100,16 @@ async fn spawn_mock_alpaca_server() -> (String, Arc<Mutex<MockAlpacaState>>) {
             }),
         )
         .route(
+            "/v2/orders:by_client_order_id",
+            get(|| async { (StatusCode::NOT_FOUND, Json(json!({"message": "not found"}))) }),
+        )
+        .route(
+            "/v2/account/activities/FILL",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
             "/v2/orders",
-            post(
+            get(|| async { Json(json!([])) }).post(
                 |State(state): State<Arc<Mutex<MockAlpacaState>>>, Json(body): Json<Value>| async move {
                     let mut guard = state.lock().await;
                     guard.submitted_orders.push(body.clone());

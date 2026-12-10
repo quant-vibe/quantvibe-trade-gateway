@@ -5,7 +5,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use gateway_core::proto::{
@@ -525,8 +525,12 @@ async fn spawn_alpaca_overnight_mock() -> (String, Arc<Mutex<AlpacaOvernightMock
             }),
         )
         .route(
+            "/v2/account/activities/FILL",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
             "/v2/orders",
-            post(
+            get(|| async { Json(json!([])) }).post(
                 |State(mock): State<Arc<Mutex<AlpacaOvernightMock>>>, Json(body): Json<Value>| async move {
                     mock.lock().await.submitted_orders.push(body.clone());
                     Json(json!({
@@ -947,8 +951,12 @@ async fn alpaca_clock_and_overnight_asset_lookup_failures_fail_closed_e2e() {
             }),
         )
         .route(
+            "/v2/account/activities/FILL",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
             "/v2/orders",
-            post({
+            get(|| async { Json(json!([])) }).post({
                 let cnt = submitted_count.clone();
                 move || {
                     let cnt = cnt.clone();

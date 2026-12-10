@@ -697,6 +697,10 @@ async fn replace_order_supports_resting_exit_limit_stop_stop_limit_and_nested_ch
             }),
         )
         .route(
+            "/v2/account/activities/FILL",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
             "/v2/orders",
             get(|| async {
                 Json(json!([{

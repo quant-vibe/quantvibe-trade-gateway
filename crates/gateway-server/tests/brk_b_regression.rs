@@ -9,7 +9,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use gateway_core::{
     canonicalize_us_share_class_symbol, evaluate_pre_trade_policy, to_dot_share_class_symbol,
@@ -121,7 +121,7 @@ async fn spawn_strict_live_alpaca_mock() -> (String, Arc<Mutex<StrictLiveAlpacaM
         )
         .route(
             "/v2/orders",
-            post(
+            get(|| async { Json(json!([])) }).post(
                 |State(st): State<Arc<Mutex<StrictLiveAlpacaMock>>>, Json(body): Json<Value>| async move {
                     let sym = body["symbol"].as_str().unwrap_or("").to_string();
                     st.lock().await.received_order_symbols.push(sym.clone());

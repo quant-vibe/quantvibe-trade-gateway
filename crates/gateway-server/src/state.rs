@@ -45,7 +45,31 @@ const PENDING_APPROVALS_FILE_NAME: &str = "pending_approvals.json";
 const ALERT_DESTINATIONS_FILE_NAME: &str = "alert_destinations.json";
 const WASH_SALE_LOSSES_FILE_NAME: &str = "wash_sale_losses.json";
 const MAX_PERSISTED_WASH_SALE_LOSSES: usize = 2_000;
+const MAX_RESOLVED_PENDING_APPROVALS: usize = 500;
 pub const ALERT_VAULT_PLUGIN_ID: &str = "alert_destination";
+
+fn prune_resolved_approvals(map: &mut BTreeMap<String, PendingApprovalOrder>) {
+    let mut resolved: Vec<(String, String)> = map
+        .iter()
+        .filter(|(_, item)| item.status != ApprovalStatus::Pending)
+        .map(|(id, item)| {
+            let ts = item
+                .resolved_at_utc
+                .as_deref()
+                .unwrap_or(&item.created_at_utc)
+                .to_string();
+            (ts, id.clone())
+        })
+        .collect();
+    if resolved.len() <= MAX_RESOLVED_PENDING_APPROVALS {
+        return;
+    }
+    resolved.sort();
+    let excess = resolved.len() - MAX_RESOLVED_PENDING_APPROVALS;
+    for (_, id) in resolved.into_iter().take(excess) {
+        map.remove(&id);
+    }
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PersistedWashSaleLosses {
@@ -783,6 +807,7 @@ impl GatewayState {
                 .write()
                 .map_err(|_| GatewayError::Vault("approval queue lock poisoned".into()))?;
             g.insert(approval.approval_id.clone(), approval.clone());
+            prune_resolved_approvals(&mut g);
             self.persist_approvals_map(&g)?;
         }
         self.emit_alert(
@@ -842,6 +867,7 @@ impl GatewayState {
             item.broker_order_id = broker_order_id;
             item.clone()
         };
+        prune_resolved_approvals(&mut guard);
         self.persist_approvals_map(&guard)?;
         Ok(resolved)
     }
@@ -1216,5 +1242,63 @@ impl GatewayState {
             }
             _ => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_core::{OrderClass, OrderSide, OrderType, TimeInForce};
+
+    #[test]
+    fn prune_resolved_approvals_bounds_history_and_keeps_pending() {
+        let mut map = BTreeMap::new();
+        let make = |id: &str, status: ApprovalStatus, ts: &str| PendingApprovalOrder {
+            approval_id: id.to_string(),
+            plugin_id: "alpaca".to_string(),
+            environment: ExecutionEnvironment::Paper,
+            canonical_symbol: "AAPL".to_string(),
+            estimated_notional: None,
+            reason: "test".to_string(),
+            status,
+            created_at_utc: ts.to_string(),
+            resolved_at_utc: (status != ApprovalStatus::Pending).then(|| ts.to_string()),
+            resolution_note: None,
+            broker_order_id: None,
+            request: OrderRequest {
+                client_order_id: format!("cid-{id}"),
+                plugin_id: None,
+                symbol: "AAPL".to_string(),
+                asset_class: None,
+                side: OrderSide::Buy,
+                order_type: OrderType::Limit,
+                order_class: OrderClass::Simple,
+                time_in_force: TimeInForce::Day,
+                qty: Some(FixedDecimal::ONE),
+                notional: None,
+                limit_price: Some(FixedDecimal::HUNDRED),
+                stop_price: None,
+                trail_price: None,
+                trail_percent: None,
+                extended_hours: false,
+                position_intent: None,
+                take_profit: None,
+                stop_loss: None,
+                reference_price: None,
+                extra: BTreeMap::new(),
+            },
+        };
+        map.insert("apr-pending".into(), make("apr-pending", ApprovalStatus::Pending, "2026-01-01T00:00:00Z"));
+        for i in 0..(MAX_RESOLVED_PENDING_APPROVALS + 25) {
+            let id = format!("apr-res-{i:04}");
+            let ts = format!("2026-01-01T00:{:02}:{:02}Z", i / 60, i % 60);
+            map.insert(id.clone(), make(&id, ApprovalStatus::Approved, &ts));
+        }
+        prune_resolved_approvals(&mut map);
+        assert_eq!(map.len(), MAX_RESOLVED_PENDING_APPROVALS + 1);
+        assert!(map.contains_key("apr-pending"));
+        assert!(!map.contains_key("apr-res-0000"));
+        assert!(!map.contains_key("apr-res-0024"));
+        assert!(map.contains_key("apr-res-0025"));
     }
 }

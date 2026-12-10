@@ -440,13 +440,17 @@ async fn submit_order_checked_locked(
             )));
         }
     }
-    if let Ok(Some(existing)) = plugin.get_order_by_client_id(&req.client_order_id).await {
-        state.idempotency.lock().await.record(
-            &plugin_meta.id,
-            &req.client_order_id,
-            existing.clone(),
-        );
-        return Ok(CheckedOrderSubmission::IdempotentReplay(existing));
+    match plugin.get_order_by_client_id(&req.client_order_id).await {
+        Ok(Some(existing)) => {
+            state.idempotency.lock().await.record(
+                &plugin_meta.id,
+                &req.client_order_id,
+                existing.clone(),
+            );
+            return Ok(CheckedOrderSubmission::IdempotentReplay(existing));
+        }
+        Ok(None) | Err(GatewayError::NotFound(_)) => {}
+        Err(e) => return Err(e),
     }
 
     // 2. Gather live broker context for Layer 1 Common Policy + Layer 2 Broker Validation.
@@ -472,10 +476,9 @@ async fn submit_order_checked_locked(
         .list_orders(&OrderFilter {
             status: Some("open".to_string()),
             limit: Some(500),
-            symbols: vec![req.symbol.clone()],
+            symbols: Vec::new(),
         })
-        .await
-        .unwrap_or_default();
+        .await?;
     let (market_clock, asset) = resolve_policy_clock_and_asset(
         state,
         plugin.as_ref(),
@@ -491,13 +494,17 @@ async fn submit_order_checked_locked(
 
     let mut effective_policy = state.current_risk_policy();
     let wash_sale_cooldowns = if effective_policy.wash_sale_policy != WashSalePolicy::Off {
-        let fills = plugin
+        let fills = match plugin
             .list_fills(&FillFilter {
                 symbol: None,
                 limit: Some(500),
             })
             .await
-            .unwrap_or_default();
+        {
+            Ok(fills) => fills,
+            Err(e) if effective_policy.wash_sale_policy == WashSalePolicy::Block => return Err(e),
+            Err(_) => Vec::new(),
+        };
         state.active_wash_sale_cooldowns(&fills).await
     } else {
         Vec::new()
@@ -772,23 +779,29 @@ async fn replace_order_checked(
         .live_locks
         .validate(state.config.environment, plugin_meta.environment)?;
 
-    // Fetch existing order fail-closed so we know exact symbol, side, order_type, and prior qty/prices.
-    let all_orders = plugin
+    // Fetch open orders fail-closed (status="open" so >500 historical terminal orders cannot
+    // truncate older GTC open orders), resolving nested legs first and falling back to get_order.
+    let open_orders_raw = plugin
         .list_orders(&OrderFilter {
-            status: Some("all".to_string()),
+            status: Some("open".to_string()),
             limit: Some(500),
             symbols: Vec::new(),
         })
         .await?;
-    let existing = find_order_recursive(&all_orders, clean_id)
-        .cloned()
-        .ok_or_else(|| {
-            GatewayError::NotFound(format!(
-                "order {clean_id:?} not found on plugin {:?}",
-                plugin_meta.id
-            ))
-        })?;
-    let open_orders_for_guard: Vec<Order> = all_orders
+    let existing = match find_order_recursive(&open_orders_raw, clean_id).cloned() {
+        Some(found) => found,
+        None => match plugin.get_order(clean_id).await {
+            Ok(Some(found)) => found,
+            Ok(None) | Err(GatewayError::NotFound(_)) => {
+                return Err(GatewayError::NotFound(format!(
+                    "order {clean_id:?} not found on plugin {:?}",
+                    plugin_meta.id
+                )));
+            }
+            Err(e) => return Err(e),
+        },
+    };
+    let open_orders_for_guard: Vec<Order> = open_orders_raw
         .into_iter()
         .filter(|o| !o.status.is_terminal())
         .collect();
@@ -844,13 +857,17 @@ async fn replace_order_checked(
     }
 
     let wash_sale_cooldowns = if replace_policy.wash_sale_policy != WashSalePolicy::Off {
-        let fills = plugin
+        let fills = match plugin
             .list_fills(&FillFilter {
                 symbol: None,
                 limit: Some(500),
             })
             .await
-            .unwrap_or_default();
+        {
+            Ok(fills) => fills,
+            Err(e) if replace_policy.wash_sale_policy == WashSalePolicy::Block => return Err(e),
+            Err(_) => Vec::new(),
+        };
         state.active_wash_sale_cooldowns(&fills).await
     } else {
         Vec::new()

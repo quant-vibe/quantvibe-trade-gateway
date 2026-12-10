@@ -318,8 +318,12 @@ async fn alpaca_transient_408_429_503_maps_to_unavailable_and_suspended_fails_cl
             get(|| async { (StatusCode::NOT_FOUND, Json(json!({"message": "not found"}))) }),
         )
         .route(
+            "/v2/account/activities/FILL",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
             "/v2/orders",
-            post({
+            get(|| async { Json(json!([])) }).post({
                 let code = next_order_status.clone();
                 move || {
                     let code = code.clone();

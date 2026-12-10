@@ -47,6 +47,9 @@ struct GuardBrokerState {
     next_id: u64,
     replace_calls: usize,
     cancel_calls: usize,
+    fail_list_orders: bool,
+    fail_list_fills: bool,
+    fail_get_by_client_id: bool,
 }
 
 struct GuardMockBroker {
@@ -172,17 +175,28 @@ impl BrokerPlugin for GuardMockBroker {
 
     async fn list_orders(&self, filter: &OrderFilter) -> Result<Vec<Order>, GatewayError> {
         let g = self.state.lock().unwrap();
+        if g.fail_list_orders {
+            return Err(GatewayError::Unavailable("simulated list_orders outage".into()));
+        }
         let want_open = filter.status.as_deref() == Some("open");
-        Ok(g.orders
+        let iter = g
+            .orders
             .iter()
             .filter(|o| !want_open || !o.status.is_terminal())
             .filter(|o| filter.symbols.is_empty() || filter.symbols.contains(&o.symbol))
-            .cloned()
-            .collect())
+            .cloned();
+        Ok(match filter.limit {
+            Some(lim) => iter.take(lim).collect(),
+            None => iter.collect(),
+        })
     }
 
     async fn list_fills(&self, _filter: &FillFilter) -> Result<Vec<Fill>, GatewayError> {
-        Ok(self.state.lock().unwrap().fills.clone())
+        let g = self.state.lock().unwrap();
+        if g.fail_list_fills {
+            return Err(GatewayError::Unavailable("simulated list_fills outage".into()));
+        }
+        Ok(g.fills.clone())
     }
 
     async fn get_asset(&self, symbol: &str) -> Result<Asset, GatewayError> {
@@ -288,6 +302,9 @@ impl BrokerPlugin for GuardMockBroker {
         client_order_id: &str,
     ) -> Result<Option<Order>, GatewayError> {
         let g = self.state.lock().unwrap();
+        if g.fail_get_by_client_id {
+            return Err(GatewayError::Unavailable("simulated client-id lookup outage".into()));
+        }
         Ok(g.orders
             .iter()
             .rev()
@@ -951,4 +968,141 @@ fn corrupt_preferences_and_approvals_quarantine_without_crash_and_ws_uses_cumula
     assert!(!seen.record_event_if_new("ord-cum-1", "ws-exec-7", "7"));
     assert!(seen.record_event_if_new("ord-cum-1", "ws-exec-10", "10"));
     assert!(!seen.record_event_if_new("ord-cum-1", "activity-ts::uuid-10", "10"));
+}
+
+#[tokio::test]
+async fn cross_symbol_cap_error_propagation_and_open_order_replace_guards() {
+    let dir = tempdir().unwrap();
+    let broker = GuardMockBroker::new();
+    let (base, state, _handle) = spawn_test_gateway(dir.path().to_path_buf(), Arc::clone(&broker), false).await;
+    let mut prefs = state.current_preferences();
+    prefs.target_invested_cap_usd = Some(fd("2000"));
+    prefs.wash_sale_policy = WashSalePolicy::Block;
+    state.update_preferences(prefs).unwrap();
+
+    let http = reqwest::Client::new();
+    let r1 = http
+        .post(format!("{base}/v1/orders?plugin=guardmock"))
+        .json(&json!({
+            "symbol": "AAPL",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "gtc",
+            "qty": "19",
+            "limit_price": "100.00",
+            "client_order_id": "cid-r4-aapl"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r1.status().is_success(), "first $1,900 order within $2,000 cap should pass");
+    let r1_json = r1.json::<serde_json::Value>().await.unwrap();
+    let first_id = r1_json["id"]
+        .as_str()
+        .or_else(|| r1_json["order"]["id"].as_str())
+        .unwrap_or_else(|| panic!("unexpected submit response: {r1_json}"))
+        .to_string();
+
+    // 1. Second symbol resting order MUST see AAPL's open order and reject under target_invested_cap_usd.
+    let r2 = http
+        .post(format!("{base}/v1/orders?plugin=guardmock"))
+        .json(&json!({
+            "symbol": "MSFT",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "19",
+            "limit_price": "100.00",
+            "client_order_id": "cid-r4-msft"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status().as_u16(), 422);
+    assert!(r2.text().await.unwrap().contains("target_invested_cap_usd"));
+
+    // 2. list_orders outage fails closed (no unwrap_or_default bypass).
+    broker.state.lock().unwrap().fail_list_orders = true;
+    let r_ord_err = http
+        .post(format!("{base}/v1/orders?plugin=guardmock"))
+        .json(&json!({
+            "symbol": "NVDA",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "1",
+            "limit_price": "50.00",
+            "client_order_id": "cid-r4-ord-err"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ord_err.status().as_u16(), 503);
+    broker.state.lock().unwrap().fail_list_orders = false;
+
+    // 3. list_fills outage fails closed when wash_sale_policy == Block.
+    broker.state.lock().unwrap().fail_list_fills = true;
+    let r_fill_err = http
+        .post(format!("{base}/v1/orders?plugin=guardmock"))
+        .json(&json!({
+            "symbol": "NVDA",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "1",
+            "limit_price": "50.00",
+            "client_order_id": "cid-r4-fill-err"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fill_err.status().as_u16(), 503);
+    broker.state.lock().unwrap().fail_list_fills = false;
+
+    // 4. get_order_by_client_id transient error propagates instead of blindly submitting.
+    broker.state.lock().unwrap().fail_get_by_client_id = true;
+    let count_before = broker.state.lock().unwrap().orders.len();
+    let r_cid_err = http
+        .post(format!("{base}/v1/orders?plugin=guardmock"))
+        .json(&json!({
+            "symbol": "NVDA",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "1",
+            "limit_price": "50.00",
+            "client_order_id": "cid-r4-cid-err"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cid_err.status().as_u16(), 503);
+    assert_eq!(broker.state.lock().unwrap().orders.len(), count_before);
+    broker.state.lock().unwrap().fail_get_by_client_id = false;
+
+    // 5. replace_order queries status="open" so >500 historical filled orders cannot hide an open GTC order.
+    {
+        let mut g = broker.state.lock().unwrap();
+        let existing_open = g.orders.remove(0);
+        for i in 0..505 {
+            let mut closed = existing_open.clone();
+            closed.id = format!("hist-{i}");
+            closed.client_order_id = format!("cid-hist-{i}");
+            closed.status = OrderStatus::Filled;
+            g.orders.push(closed);
+        }
+        g.orders.push(existing_open);
+    }
+    let r_rep = http
+        .patch(format!("{base}/v1/orders/{first_id}?plugin=guardmock"))
+        .json(&json!({ "limit_price": "101.00" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r_rep.status().is_success(), "open GTC order past 500 filled orders must still be replaceable");
 }
