@@ -1603,6 +1603,8 @@ pub struct ProtoUserTradingPreferences {
     pub require_bracket_on_entry: Option<bool>,
     #[prost(string, optional, tag = "18")]
     pub wash_sale_policy: Option<String>,
+    #[prost(message, optional, tag = "19")]
+    pub target_invested_cap_usd: Option<DecimalValue>,
 }
 
 impl From<&UserTradingPreferences> for ProtoUserTradingPreferences {
@@ -1626,6 +1628,7 @@ impl From<&UserTradingPreferences> for ProtoUserTradingPreferences {
             updated_at_utc: p.updated_at_utc.clone(),
             require_bracket_on_entry: Some(p.require_bracket_on_entry),
             wash_sale_policy: Some(p.wash_sale_policy.as_str().to_string()),
+            target_invested_cap_usd: opt_dec_to_proto(p.target_invested_cap_usd),
         }
     }
 }
@@ -1671,6 +1674,7 @@ impl TryFrom<ProtoUserTradingPreferences> for UserTradingPreferences {
                 .require_bracket_on_entry
                 .unwrap_or(defaults.require_bracket_on_entry),
             wash_sale_policy,
+            target_invested_cap_usd: opt_proto_to_dec(p.target_invested_cap_usd)?,
             updated_at_utc: p.updated_at_utc,
         })
     }

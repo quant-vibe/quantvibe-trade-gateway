@@ -247,6 +247,7 @@ async fn preferences_stage_b_approval_and_write_only_trade_alerts_end_to_end() {
         updated_at_utc: String::new(),
         require_bracket_on_entry: None, // omitted on wire -> must default to true (fail-closed)
         wash_sale_policy: None,         // omitted on wire -> must default to "block" (fail-closed)
+        target_invested_cap_usd: None,
     };
     let put_prefs = http
         .put(format!("{base}/v1/preferences"))

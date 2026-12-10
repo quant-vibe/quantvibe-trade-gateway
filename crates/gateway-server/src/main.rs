@@ -257,6 +257,22 @@ async fn main() {
                     }
                 }
             }
+            if let Some(raw) = non_empty_env("QUANT_GATEWAY_TARGET_INVESTED_CAP_USD") {
+                match FixedDecimal::from_str_rounded(&raw) {
+                    Ok(v) if !v.is_negative() => risk_policy.target_invested_cap_usd = Some(v),
+                    _ => {
+                        eprintln!("Invalid QUANT_GATEWAY_TARGET_INVESTED_CAP_USD (expected finite number >= 0)");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            if risk_policy
+                .target_invested_cap_usd
+                .is_some_and(|v| v.is_negative())
+            {
+                eprintln!("Invalid risk.target_invested_cap_usd (expected >= 0)");
+                std::process::exit(2);
+            }
             if let Some(raw) = non_empty_env("QUANT_GATEWAY_ALLOW_SHORT_EQUITY") {
                 risk_policy.allow_short_equity =
                     matches!(raw.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");

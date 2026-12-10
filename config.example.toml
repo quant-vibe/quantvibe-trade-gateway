@@ -7,6 +7,8 @@ default_plugin = "papersim"
 [risk]
 environment = "paper"
 max_order_notional = "25000"
+# Optional permanent hard ceiling on total deployed capital (omit for uncapped; never rises with gains):
+# target_invested_cap_usd = "2000"
 max_single_position_pct = "0.25"
 max_daily_loss = "2500"
 max_orders_per_day = 100

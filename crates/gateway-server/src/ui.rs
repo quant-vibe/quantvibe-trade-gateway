@@ -220,6 +220,10 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <input id="pref-approval-threshold" type="text" placeholder="e.g. 5000" class="num">
         </div>
         <div class="field">
+          <label for="pref-target-invested-cap">Target Invested Cap USD (optional, permanent)</label>
+          <input id="pref-target-invested-cap" type="number" inputmode="decimal" min="0" step="0.01" placeholder="Uncapped" class="num">
+        </div>
+        <div class="field">
           <label for="pref-wash-sale-policy">Wash-Sale Guard (30-Day IRS)</label>
           <select id="pref-wash-sale-policy">
             <option value="block">Block re-entry for 30 days (Default)</option>
@@ -927,6 +931,7 @@ pub const APP_JS: &str = r#"/* Strict CSP-safe, textContent-only, write-only con
         document.getElementById("pref-allowed-symbols").value = (prefs.allowed_symbols || []).join(", ");
         document.getElementById("pref-blocked-symbols").value = (prefs.blocked_symbols || []).join(", ");
         document.getElementById("pref-approval-threshold").value = prefs.approval_threshold_usd ? String(prefs.approval_threshold_usd) : "";
+        document.getElementById("pref-target-invested-cap").value = prefs.target_invested_cap_usd != null ? String(prefs.target_invested_cap_usd) : "";
         document.getElementById("pref-wash-sale-policy").value = prefs.wash_sale_policy === "warn" ? "warn" : "block";
         document.getElementById("pref-require-bracket").checked = Boolean(prefs.require_bracket_on_entry ?? true);
         document.getElementById("pref-require-approval").checked = Boolean(prefs.require_approval);
@@ -1067,6 +1072,7 @@ pub const APP_JS: &str = r#"/* Strict CSP-safe, textContent-only, write-only con
     const blockedRaw = document.getElementById("pref-blocked-symbols").value.trim();
     const blockedSymbols = blockedRaw ? blockedRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
     const threshRaw = document.getElementById("pref-approval-threshold").value.trim();
+    const targetCapRaw = document.getElementById("pref-target-invested-cap").value.trim();
     const maxOrdersVal = Number.parseInt(document.getElementById("pref-max-orders-day").value.trim(), 10);
     const payload = {
       allowed_symbols: allowedSymbols,
@@ -1084,6 +1090,7 @@ pub const APP_JS: &str = r#"/* Strict CSP-safe, textContent-only, write-only con
       max_orders_per_day: Number.isFinite(maxOrdersVal) && maxOrdersVal >= 0 ? maxOrdersVal : 100,
       require_approval: document.getElementById("pref-require-approval").checked,
       approval_threshold_usd: threshRaw || null,
+      target_invested_cap_usd: targetCapRaw !== "" ? targetCapRaw : null,
       require_bracket_on_entry: document.getElementById("pref-require-bracket").checked,
       wash_sale_policy: document.getElementById("pref-wash-sale-policy").value || "block",
     };

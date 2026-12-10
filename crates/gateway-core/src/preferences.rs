@@ -64,6 +64,9 @@ pub struct UserTradingPreferences {
     /// Configurable IRS 30-day wash-sale realized-loss protection (`block` default | `warn` | `off`).
     #[serde(default)]
     pub wash_sale_policy: WashSalePolicy,
+    /// Optional permanent hard USD ceiling on total deployed capital (`None` = uncapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_invested_cap_usd: Option<FixedDecimal>,
     #[serde(default)]
     pub updated_at_utc: String,
 }
@@ -96,6 +99,7 @@ impl Default for UserTradingPreferences {
             approval_threshold_usd: None,
             require_bracket_on_entry: true,
             wash_sale_policy: WashSalePolicy::Block,
+            target_invested_cap_usd: None,
             updated_at_utc: String::new(),
         }
     }
@@ -132,6 +136,13 @@ impl UserTradingPreferences {
                 ));
             }
         }
+        if let Some(cap) = self.target_invested_cap_usd {
+            if cap.is_negative() {
+                return Err(GatewayError::Validation(
+                    "target_invested_cap_usd must be non-negative when set".to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -156,6 +167,7 @@ impl UserTradingPreferences {
             approval_threshold_usd: self.approval_threshold_usd,
             require_bracket_on_entry: self.require_bracket_on_entry,
             wash_sale_policy: self.wash_sale_policy,
+            target_invested_cap_usd: self.target_invested_cap_usd,
         }
     }
 
@@ -178,6 +190,7 @@ impl UserTradingPreferences {
             approval_threshold_usd: cfg.approval_threshold_usd,
             require_bracket_on_entry: cfg.require_bracket_on_entry,
             wash_sale_policy: cfg.wash_sale_policy,
+            target_invested_cap_usd: cfg.target_invested_cap_usd,
             updated_at_utc: String::new(),
         }
     }
