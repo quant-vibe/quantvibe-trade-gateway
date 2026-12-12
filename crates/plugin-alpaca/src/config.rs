@@ -1,34 +1,29 @@
 //! Alpaca environment isolation, credential key-prefix enforcement, and strict SSRF endpoint pinning.
+//!
+//! Delegates canonical endpoint constants, `PK*`/`AK*` key-prefix enforcement, and host allowlist
+//! checks to [`alpaca_markets`].
 
+pub use alpaca_markets::{ALPACA_LIVE_BASE_URL, ALPACA_PAPER_BASE_URL};
+
+use alpaca_markets::{
+    env_lookup, validate_key_prefix, validate_trading_url_parsed, AlpacaEnvironment,
+};
 use gateway_core::{
     redact_secrets, ExecutionEnvironment, GatewayError, LiveSafetyLocks, SecretString,
 };
 use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
-use url::{Host, Url};
-
-pub const ALPACA_PAPER_BASE_URL: &str = "https://paper-api.alpaca.markets";
-pub const ALPACA_LIVE_BASE_URL: &str = "https://api.alpaca.markets";
 
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 15;
 
-fn env_lookup(key: &str, env_override: Option<&HashMap<String, String>>) -> String {
-    match env_override {
-        Some(map) => map.get(key).cloned().unwrap_or_default(),
-        None => std::env::var(key).unwrap_or_default(),
-    }
-    .trim()
-    .to_string()
-}
-
-fn is_strict_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        None => false,
+#[inline]
+pub(crate) fn to_alpaca_env(environment: ExecutionEnvironment) -> AlpacaEnvironment {
+    if environment.is_live() {
+        AlpacaEnvironment::Live
+    } else {
+        AlpacaEnvironment::Paper
     }
 }
 
@@ -37,22 +32,8 @@ pub fn validate_alpaca_key_prefix(
     api_key: &str,
     environment: ExecutionEnvironment,
 ) -> Result<(), GatewayError> {
-    let trimmed = api_key.trim();
-    if trimmed.is_empty() {
-        return Err(GatewayError::Auth("Alpaca API key is empty".to_string()));
-    }
-    let upper = trimmed.to_ascii_uppercase();
-    if environment.is_paper() && upper.starts_with("AK") {
-        return Err(GatewayError::Auth(
-            "refusing live Alpaca key (AK...) in paper mode".to_string(),
-        ));
-    }
-    if environment.is_live() && upper.starts_with("PK") {
-        return Err(GatewayError::Auth(
-            "refusing paper Alpaca key (PK...) in live mode".to_string(),
-        ));
-    }
-    Ok(())
+    validate_key_prefix(api_key, to_alpaca_env(environment))
+        .map_err(|e| GatewayError::Auth(e.to_string()))
 }
 
 /// Strictly validate an Alpaca Trading v2 base URL against SSRF and paper/live cross-routing.
@@ -61,63 +42,16 @@ pub fn validate_alpaca_base_url(
     environment: ExecutionEnvironment,
     allow_loopback_http: bool,
 ) -> Result<String, GatewayError> {
-    let clean = raw_url.trim().trim_end_matches('/');
-    let parsed = Url::parse(clean).map_err(|e| {
-        GatewayError::InvalidEndpoint(format!(
-            "malformed Alpaca base URL: {}",
-            redact_secrets(&e.to_string(), &[])
-        ))
-    })?;
-
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(GatewayError::InvalidEndpoint(
-            "Alpaca base URL must not contain userinfo credentials".to_string(),
-        ));
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(GatewayError::InvalidEndpoint(
-            "Alpaca base URL must not contain query or fragment".to_string(),
-        ));
-    }
+    let parsed =
+        validate_trading_url_parsed(raw_url, to_alpaca_env(environment), allow_loopback_http)
+            .map_err(|e| GatewayError::InvalidEndpoint(redact_secrets(&e.to_string(), &[])))?;
     let path = parsed.path().trim_end_matches('/');
     if !path.is_empty() {
         return Err(GatewayError::InvalidEndpoint(format!(
             "Alpaca base URL must not include a custom path prefix ({path:?})"
         )));
     }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| GatewayError::InvalidEndpoint("Alpaca base URL missing host".to_string()))?;
-    let host_lower = host.to_ascii_lowercase();
-    if host_lower.ends_with('.') {
-        return Err(GatewayError::InvalidEndpoint(
-            "Alpaca base URL host must not end with a trailing dot".to_string(),
-        ));
-    }
-
-    let expected_host = if environment.is_live() {
-        "api.alpaca.markets"
-    } else {
-        "paper-api.alpaca.markets"
-    };
-
-    match parsed.scheme() {
-        "https" if host_lower == expected_host => {
-            if let Some(port) = parsed.port() {
-                if port != 443 {
-                    return Err(GatewayError::InvalidEndpoint(format!(
-                        "unexpected port {port} on Alpaca HTTPS host"
-                    )));
-                }
-            }
-            Ok(format!("https://{expected_host}"))
-        }
-        "http" if allow_loopback_http && is_strict_loopback(&parsed) => Ok(clean.to_string()),
-        other => Err(GatewayError::InvalidEndpoint(format!(
-            "untrusted or mismatched Alpaca URL for {} mode (scheme={other:?}, host={host_lower:?}; expected https://{expected_host})",
-            environment.as_str()
-        ))),
-    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 /// Zeroizing, prefix-validated Alpaca API credentials with redacted `Debug`.
@@ -187,6 +121,19 @@ impl AlpacaCredentials {
         Ok((creds, locks))
     }
 
+    #[cfg(feature = "native")]
+    pub(crate) fn to_alpaca_credentials(
+        &self,
+        environment: ExecutionEnvironment,
+    ) -> Result<alpaca_markets::AlpacaCredentials, GatewayError> {
+        alpaca_markets::AlpacaCredentials::new(
+            to_alpaca_env(environment),
+            self.api_key(),
+            self.api_secret(),
+        )
+        .map_err(|e| GatewayError::Auth(e.to_string()))
+    }
+
     #[inline]
     pub fn api_key(&self) -> &str {
         self.api_key.expose_secret()
@@ -230,11 +177,7 @@ impl AlpacaPluginConfig {
         credentials: AlpacaCredentials,
         live_locks: LiveSafetyLocks,
     ) -> Self {
-        let base_url = if environment.is_live() {
-            ALPACA_LIVE_BASE_URL.to_string()
-        } else {
-            ALPACA_PAPER_BASE_URL.to_string()
-        };
+        let base_url = to_alpaca_env(environment).default_trading_url().to_string();
         Self {
             plugin_id: "alpaca".to_string(),
             environment,
@@ -262,7 +205,7 @@ impl AlpacaPluginConfig {
         self
     }
 
-    /// Override base URL strictly for loopback mock-HTTP testing (`http://127.0.0.1:<port>`).
+    /// Override base URL strictly for loopback HTTP testing (`http://127.0.0.1:<port>`).
     pub fn with_loopback_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
         self.allow_loopback_http = true;
@@ -271,7 +214,8 @@ impl AlpacaPluginConfig {
 
     /// Fail-closed validation of live locks, key prefix, timeouts, and SSRF endpoint rules.
     pub fn validate(&self) -> Result<String, GatewayError> {
-        self.live_locks.validate(self.environment, self.environment)?;
+        self.live_locks
+            .validate(self.environment, self.environment)?;
         validate_alpaca_key_prefix(self.credentials.api_key(), self.environment)?;
         if self.connect_timeout.is_zero() || self.request_timeout.is_zero() {
             return Err(GatewayError::Validation(
@@ -301,12 +245,9 @@ mod tests {
         )
         .is_err());
 
-        let live_creds = AlpacaCredentials::new(
-            ExecutionEnvironment::Live,
-            "AKLIVEKEY1234567890",
-            "secret",
-        )
-        .unwrap();
+        let live_creds =
+            AlpacaCredentials::new(ExecutionEnvironment::Live, "AKLIVEKEY1234567890", "secret")
+                .unwrap();
 
         // Missing lock 1 or lock 2 fails closed.
         let cfg_locked = AlpacaPluginConfig::new(
@@ -334,6 +275,16 @@ mod tests {
         cfg_wrong_host.base_url = ALPACA_PAPER_BASE_URL.to_string();
         assert!(matches!(
             cfg_wrong_host.validate(),
+            Err(GatewayError::InvalidEndpoint(_))
+        ));
+
+        // Custom path prefix on loopback HTTP still rejected fail-closed.
+        assert!(matches!(
+            validate_alpaca_base_url(
+                "http://127.0.0.1:8080/v2",
+                ExecutionEnvironment::Paper,
+                true
+            ),
             Err(GatewayError::InvalidEndpoint(_))
         ));
     }
