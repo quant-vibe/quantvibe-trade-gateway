@@ -1,52 +1,98 @@
 //! Stateless, WASM-compatible Alpaca Trading API v2 wire builders, parsers, `BRK.B` normalization,
-//! and broker-layer additive order validation.
+//! and broker-layer additive order validation backed by [`alpaca_markets`].
 //!
 //! Shared directly between the native [`crate::AlpacaPlugin`] and Cloudflare Workers (`wasm32`).
 
+use crate::config::to_alpaca_env;
+use alpaca_markets::AlpacaError;
+use chrono::{DateTime, SecondsFormat, Utc};
 use gateway_core::types::mask_account_label;
 use gateway_core::{
-    canonicalize_symbol, format_occ_option_symbol, is_occ_option_symbol,
-    merge_broker_clock_with_schedule, parse_occ_option_symbol, to_dot_share_class_symbol, Account,
-    Asset, AssetClass, ExecutionEnvironment, Fill, FixedDecimal, GatewayError, MarketClock, Order,
-    OrderClass, OrderRequest, OrderSide, OrderStatus, OrderType, Position, PositionIntent,
-    ReplaceOrderRequest, ScheduleMode, TimeInForce,
+    canonicalize_symbol, merge_broker_clock_with_schedule, Account, Asset, AssetClass,
+    ExecutionEnvironment, Fill, FixedDecimal, GatewayError, MarketClock, Order, OrderClass,
+    OrderRequest, OrderSide, OrderStatus, OrderType, Position, PositionIntent, ReplaceOrderRequest,
+    ScheduleMode, TimeInForce,
 };
-use serde::{Deserialize, Deserializer, Serialize};
-use url::Url;
-
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
 
 /// Maximum Alpaca `client_order_id` length.
-pub const ALPACA_MAX_CLIENT_ORDER_ID_LEN: usize = 128;
+pub const ALPACA_MAX_CLIENT_ORDER_ID_LEN: usize = alpaca_markets::MAX_CLIENT_ORDER_ID_LEN;
+
+pub type AlpacaAccountWire = alpaca_markets::Account;
+pub type AlpacaPositionWire = alpaca_markets::Position;
+pub type AlpacaAssetWire = alpaca_markets::Asset;
+pub type AlpacaClockWire = alpaca_markets::Clock;
+pub type AlpacaTakeProfitWire = alpaca_markets::TakeProfitSpec;
+pub type AlpacaStopLossWire = alpaca_markets::StopLossSpec;
+pub type AlpacaCreateOrderWire = alpaca_markets::CreateOrderRequest;
+pub type AlpacaReplaceOrderWire = alpaca_markets::ReplaceOrderRequest;
+pub type AlpacaOrderWire = alpaca_markets::Order;
+pub type AlpacaFillActivityWire = alpaca_markets::FillActivity;
+
+fn to_alpaca_asset_class(asset_class: &AssetClass) -> alpaca_markets::AssetClass {
+    match asset_class {
+        AssetClass::UsEquity => alpaca_markets::AssetClass::UsEquity,
+        AssetClass::UsOption => alpaca_markets::AssetClass::UsOption,
+        AssetClass::Crypto => alpaca_markets::AssetClass::Crypto,
+        AssetClass::Other(raw) => alpaca_markets::AssetClass::from_raw(raw),
+    }
+}
+
+fn to_alpaca_order_side(side: OrderSide) -> alpaca_markets::OrderSide {
+    match side {
+        OrderSide::Buy => alpaca_markets::OrderSide::Buy,
+        OrderSide::Sell => alpaca_markets::OrderSide::Sell,
+    }
+}
+
+fn to_alpaca_order_type(order_type: OrderType) -> alpaca_markets::OrderType {
+    match order_type {
+        OrderType::Market => alpaca_markets::OrderType::Market,
+        OrderType::Limit => alpaca_markets::OrderType::Limit,
+        OrderType::Stop => alpaca_markets::OrderType::Stop,
+        OrderType::StopLimit => alpaca_markets::OrderType::StopLimit,
+        OrderType::TrailingStop => alpaca_markets::OrderType::TrailingStop,
+    }
+}
+
+fn to_alpaca_tif(tif: TimeInForce) -> alpaca_markets::TimeInForce {
+    match tif {
+        TimeInForce::Day => alpaca_markets::TimeInForce::Day,
+        TimeInForce::Gtc => alpaca_markets::TimeInForce::Gtc,
+        TimeInForce::Opg => alpaca_markets::TimeInForce::Opg,
+        TimeInForce::Cls => alpaca_markets::TimeInForce::Cls,
+        TimeInForce::Ioc => alpaca_markets::TimeInForce::Ioc,
+        TimeInForce::Fok => alpaca_markets::TimeInForce::Fok,
+    }
+}
+
+fn to_alpaca_order_class(order_class: OrderClass) -> alpaca_markets::OrderClass {
+    match order_class {
+        OrderClass::Simple => alpaca_markets::OrderClass::Simple,
+        OrderClass::Bracket => alpaca_markets::OrderClass::Bracket,
+        OrderClass::Oco => alpaca_markets::OrderClass::Oco,
+        OrderClass::Oto => alpaca_markets::OrderClass::Oto,
+    }
+}
+
+fn to_alpaca_position_intent(intent: PositionIntent) -> alpaca_markets::PositionIntent {
+    match intent {
+        PositionIntent::BuyToOpen => alpaca_markets::PositionIntent::BuyToOpen,
+        PositionIntent::BuyToClose => alpaca_markets::PositionIntent::BuyToClose,
+        PositionIntent::SellToOpen => alpaca_markets::PositionIntent::SellToOpen,
+        PositionIntent::SellToClose => alpaca_markets::PositionIntent::SellToClose,
+    }
+}
+
+fn format_utc_rfc3339(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+}
 
 /// Normalize an equity/option symbol strictly for Alpaca's Trading API v2 wire format:
 /// - US share-class equities (`BRK-B`, `BF-B`) -> dotted (`BRK.B`, `BF.B`).
 /// - OCC options -> compact root uppercase (`BRK.B261218C00450000` -> `BRKB261218C00450000`).
 pub fn to_alpaca_wire_symbol(symbol: &str, asset_class: Option<&AssetClass>) -> String {
-    let clean = symbol.trim().to_ascii_uppercase();
-    if matches!(asset_class, Some(AssetClass::UsOption)) || is_occ_option_symbol(&clean) {
-        if let Ok(parsed) = parse_occ_option_symbol(&clean) {
-            if parsed.raw_root.contains('.') || parsed.raw_root.contains('-') {
-                if let Ok(compact) = format_occ_option_symbol(
-                    &parsed.underlying,
-                    &parsed.expiration,
-                    &parsed.option_type,
-                    parsed.strike,
-                    true,
-                ) {
-                    return compact;
-                }
-            }
-        }
-        return clean;
-    }
-    to_dot_share_class_symbol(&clean)
+    let mapped_class = asset_class.map(to_alpaca_asset_class);
+    alpaca_markets::to_alpaca_wire_symbol(symbol, mapped_class.as_ref())
 }
 
 /// Additive Alpaca broker-layer validation running strictly AFTER common-layer policy enforcement.
@@ -73,7 +119,7 @@ pub fn validate_alpaca_broker_order(
     }
 
     let is_option = matches!(request.asset_class, Some(AssetClass::UsOption))
-        || is_occ_option_symbol(&request.symbol)
+        || alpaca_markets::is_occ_option_symbol(&request.symbol)
         || asset.is_some_and(|a| a.asset_class == AssetClass::UsOption);
 
     if is_option {
@@ -135,7 +181,10 @@ pub fn validate_alpaca_broker_order(
                     .to_string(),
             ));
         }
-        if !request.qty.is_some_and(|q| q.is_positive() && q.is_whole_integer()) {
+        if !request
+            .qty
+            .is_some_and(|q| q.is_positive() && q.is_whole_integer())
+        {
             return Err(GatewayError::Validation(
                 "Alpaca extended_hours orders require whole-share integer qty".to_string(),
             ));
@@ -166,10 +215,7 @@ fn parse_decimal(field: &str, raw: &str) -> Result<FixedDecimal, GatewayError> {
     })
 }
 
-fn parse_opt_decimal(
-    field: &str,
-    raw: Option<&str>,
-) -> Result<Option<FixedDecimal>, GatewayError> {
+fn parse_opt_decimal(field: &str, raw: Option<&str>) -> Result<Option<FixedDecimal>, GatewayError> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
         Some(v) => Ok(Some(parse_decimal(field, v)?)),
@@ -226,252 +272,20 @@ fn parse_position_intent(raw: Option<&str>) -> Option<PositionIntent> {
     }
 }
 
-pub(crate) fn is_real_alpaca_host(base_url: &str) -> bool {
-    Url::parse(base_url).ok().is_some_and(|u| {
-        u.host_str().is_some_and(|h| {
-            h.eq_ignore_ascii_case("api.alpaca.markets")
-                || h.eq_ignore_ascii_case("paper-api.alpaca.markets")
-        })
-    })
-}
-
-fn default_usd() -> String {
-    "USD".to_string()
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AlpacaAccountWire {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub account_number: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub status: String,
-    #[serde(default = "default_usd", deserialize_with = "deserialize_null_default")]
-    pub currency: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub cash: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub buying_power: String,
-    #[serde(default)]
-    pub non_marginable_buying_power: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub equity: String,
-    #[serde(default)]
-    pub last_equity: Option<String>,
-    #[serde(default)]
-    pub options_trading_level: Option<u8>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub shorting_enabled: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub trading_blocked: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub account_blocked: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub transfers_blocked: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub trade_suspended_by_user: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub pattern_day_trader: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub daytrade_count: u32,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AlpacaPositionWire {
-    pub symbol: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub asset_class: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub qty: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub avg_entry_price: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub current_price: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub market_value: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub unrealized_pl: String,
-    #[serde(default)]
-    pub cost_basis: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AlpacaAssetWire {
-    pub symbol: String,
-    #[serde(rename = "class", default, deserialize_with = "deserialize_null_default")]
-    pub asset_class: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub name: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub exchange: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub status: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub tradable: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub marginable: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub shortable: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub easy_to_borrow: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub fractionable: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub attributes: Vec<String>,
-    #[serde(default)]
-    pub overnight_tradable: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AlpacaClockWire {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub timestamp: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub is_open: bool,
-    #[serde(default)]
-    pub next_open: Option<String>,
-    #[serde(default)]
-    pub next_close: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AlpacaTakeProfitWire {
-    pub limit_price: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AlpacaStopLossWire {
-    pub stop_price: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit_price: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AlpacaCreateOrderWire {
-    pub symbol: String,
-    pub side: &'static str,
-    #[serde(rename = "type")]
-    pub order_type: &'static str,
-    pub time_in_force: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub order_class: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub qty: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub notional: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit_price: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stop_price: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trail_percent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trail_price: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub extended_hours: Option<bool>,
-    pub client_order_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub position_intent: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub take_profit: Option<AlpacaTakeProfitWire>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stop_loss: Option<AlpacaStopLossWire>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AlpacaReplaceOrderWire {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub qty: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub time_in_force: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit_price: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stop_price: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trail: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_order_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AlpacaOrderWire {
-    pub id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub client_order_id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub symbol: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub asset_class: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub side: String,
-    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
-    pub order_type: String,
-    #[serde(default)]
-    pub order_class: Option<String>,
-    #[serde(default)]
-    pub time_in_force: Option<String>,
-    #[serde(default)]
-    pub qty: Option<String>,
-    #[serde(default)]
-    pub notional: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub filled_qty: String,
-    #[serde(default)]
-    pub filled_avg_price: Option<String>,
-    #[serde(default)]
-    pub limit_price: Option<String>,
-    #[serde(default)]
-    pub stop_price: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub extended_hours: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub status: String,
-    #[serde(default)]
-    pub position_intent: Option<String>,
-    #[serde(default)]
-    pub submitted_at: Option<String>,
-    #[serde(default)]
-    pub filled_at: Option<String>,
-    #[serde(default)]
-    pub parent_order_id: Option<String>,
-    #[serde(default)]
-    pub legs: Option<Vec<AlpacaOrderWire>>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AlpacaFillActivityWire {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub order_id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub symbol: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub side: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub qty: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub price: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub transaction_time: String,
-}
-
 /// Build an Alpaca `/v2/orders` wire payload normalizing `BRK-B` -> `BRK.B` deterministically.
 pub fn build_alpaca_create_order_wire(request: &OrderRequest) -> AlpacaCreateOrderWire {
     let wire_symbol = to_alpaca_wire_symbol(&request.symbol, request.asset_class.as_ref());
     let order_class_opt = if request.order_class == OrderClass::Simple {
         None
     } else {
-        Some(request.order_class.as_str())
+        Some(to_alpaca_order_class(request.order_class))
     };
     let attach_legs = request.order_class != OrderClass::Simple;
     AlpacaCreateOrderWire {
         symbol: wire_symbol,
-        side: request.side.as_str(),
-        order_type: request.order_type.as_str(),
-        time_in_force: request.time_in_force.as_str(),
+        side: to_alpaca_order_side(request.side),
+        order_type: to_alpaca_order_type(request.order_type),
+        time_in_force: to_alpaca_tif(request.time_in_force),
         order_class: order_class_opt,
         qty: request.qty.map(|v| v.to_string()),
         notional: request.notional.map(|v| v.to_string()),
@@ -484,8 +298,8 @@ pub fn build_alpaca_create_order_wire(request: &OrderRequest) -> AlpacaCreateOrd
         } else {
             None
         },
-        client_order_id: request.client_order_id.clone(),
-        position_intent: request.position_intent.map(PositionIntent::as_str),
+        client_order_id: Some(request.client_order_id.clone()),
+        position_intent: request.position_intent.map(to_alpaca_position_intent),
         take_profit: if attach_legs {
             request.take_profit.as_ref().map(|tp| AlpacaTakeProfitWire {
                 limit_price: tp.limit_price.to_string(),
@@ -501,6 +315,7 @@ pub fn build_alpaca_create_order_wire(request: &OrderRequest) -> AlpacaCreateOrd
         } else {
             None
         },
+        prediction_market: false,
     }
 }
 
@@ -513,7 +328,7 @@ pub fn build_alpaca_create_order_json(request: &OrderRequest) -> Result<String, 
 pub fn build_alpaca_replace_order_wire(request: &ReplaceOrderRequest) -> AlpacaReplaceOrderWire {
     AlpacaReplaceOrderWire {
         qty: request.qty.map(|v| v.to_string()),
-        time_in_force: request.time_in_force.map(TimeInForce::as_str),
+        time_in_force: request.time_in_force.map(to_alpaca_tif),
         limit_price: request.effective_limit_price().map(|v| v.to_string()),
         stop_price: request.stop_price.map(|v| v.to_string()),
         trail: request.trail.map(|v| v.to_string()),
@@ -527,42 +342,11 @@ pub fn verify_alpaca_account_health(
     environment: ExecutionEnvironment,
     base_url: &str,
 ) -> Result<(), GatewayError> {
-    if !acct.status.trim().eq_ignore_ascii_case("ACTIVE") {
-        return Err(GatewayError::Auth(format!(
-            "Alpaca account status is {:?} (must be ACTIVE)",
-            acct.status
-        )));
-    }
-    if acct.account_blocked || acct.trading_blocked || acct.trade_suspended_by_user {
-        return Err(GatewayError::Auth(format!(
-            "Alpaca account blocked or suspended (account_blocked={}, trading_blocked={}, trade_suspended_by_user={})",
-            acct.account_blocked,
-            acct.trading_blocked,
-            acct.trade_suspended_by_user
-        )));
-    }
-
-    let acct_num = acct.account_number.trim().to_ascii_uppercase();
-    let real_host = is_real_alpaca_host(base_url);
-    if environment.is_live() {
-        if acct_num.starts_with("PA") {
-            return Err(GatewayError::LiveExecutionLocked(
-                "live Alpaca plugin received a paper account_number (`PA*`); aborting fail-closed"
-                    .to_string(),
-            ));
-        }
-        if real_host && acct_num.is_empty() {
-            return Err(GatewayError::Auth(
-                "live Alpaca /v2/account response missing account_number".to_string(),
-            ));
-        }
-    } else if !acct_num.is_empty() && !acct_num.starts_with("PA") {
-        return Err(GatewayError::Auth(format!(
-            "paper Alpaca plugin received non-paper account_number {:?} (expected `PA*`)",
-            mask_account_label(&acct_num)
-        )));
-    }
-    Ok(())
+    acct.verify_health(to_alpaca_env(environment), base_url)
+        .map_err(|err| match err {
+            AlpacaError::LiveExecutionLocked(m) => GatewayError::LiveExecutionLocked(m),
+            other => GatewayError::Auth(other.to_string()),
+        })
 }
 
 pub fn map_alpaca_account(
@@ -602,7 +386,7 @@ pub fn map_alpaca_account(
         account_blocked: wire.account_blocked,
         trade_suspended_by_user: wire.trade_suspended_by_user,
         pattern_day_trader: wire.pattern_day_trader,
-        daytrade_count: wire.daytrade_count,
+        daytrade_count: u32::try_from(wire.daytrade_count.max(0)).unwrap_or(u32::MAX),
     })
 }
 
@@ -624,12 +408,21 @@ pub fn map_alpaca_positions(raw: Vec<AlpacaPositionWire>) -> Result<Vec<Position
         out.push(Position {
             symbol: canonicalize_symbol(&broker_symbol),
             broker_symbol,
-            asset_class: AssetClass::parse_str(&p.asset_class),
+            asset_class: AssetClass::parse_str(p.asset_class.as_str()),
             qty: parse_decimal("position.qty", &p.qty)?,
             avg_entry_price: parse_decimal("position.avg_entry_price", &p.avg_entry_price)?,
-            current_price: parse_decimal("position.current_price", &p.current_price)?,
-            market_value: parse_decimal("position.market_value", &p.market_value)?,
-            unrealized_pl: parse_decimal("position.unrealized_pl", &p.unrealized_pl)?,
+            current_price: parse_decimal(
+                "position.current_price",
+                p.current_price.as_deref().unwrap_or(""),
+            )?,
+            market_value: parse_decimal(
+                "position.market_value",
+                p.market_value.as_deref().unwrap_or(""),
+            )?,
+            unrealized_pl: parse_decimal(
+                "position.unrealized_pl",
+                p.unrealized_pl.as_deref().unwrap_or(""),
+            )?,
             cost_basis: parse_opt_decimal("position.cost_basis", p.cost_basis.as_deref())?,
         });
     }
@@ -669,20 +462,26 @@ fn map_alpaca_order_with_parent(
             )?);
         }
     }
+    let asset_class = wire
+        .asset_class
+        .as_ref()
+        .map(|ac| AssetClass::parse_str(ac.as_str()))
+        .unwrap_or(AssetClass::UsEquity);
+    let tif_opt = (!wire.time_in_force.trim().is_empty()).then_some(wire.time_in_force.as_str());
     Ok(Order {
         id: order_id,
         client_order_id: wire.client_order_id,
         plugin_id: plugin_id.to_string(),
         symbol: canonical,
         broker_symbol,
-        asset_class: AssetClass::parse_str(&wire.asset_class),
+        asset_class,
         side: parse_side(&wire.side),
         order_type: parse_order_type(&wire.order_type),
         order_class: parse_order_class(wire.order_class.as_deref()),
-        time_in_force: parse_tif(wire.time_in_force.as_deref()),
+        time_in_force: parse_tif(tif_opt),
         qty: parse_opt_decimal("order.qty", wire.qty.as_deref())?,
         notional: parse_opt_decimal("order.notional", wire.notional.as_deref())?,
-        filled_qty: parse_decimal("order.filled_qty", &wire.filled_qty)?,
+        filled_qty: parse_decimal("order.filled_qty", wire.filled_qty.as_deref().unwrap_or(""))?,
         filled_avg_price: parse_opt_decimal(
             "order.filled_avg_price",
             wire.filled_avg_price.as_deref(),
@@ -693,8 +492,8 @@ fn map_alpaca_order_with_parent(
         status: OrderStatus::from_broker_str(&raw_status),
         raw_status,
         position_intent: parse_position_intent(wire.position_intent.as_deref()),
-        submitted_at_utc: wire.submitted_at,
-        filled_at_utc: wire.filled_at,
+        submitted_at_utc: wire.submitted_at.map(format_utc_rfc3339),
+        filled_at_utc: wire.filled_at.map(format_utc_rfc3339),
         parent_order_id,
         legs,
     })
@@ -718,26 +517,9 @@ pub fn parse_alpaca_orders_json(
 }
 
 pub fn map_alpaca_asset(wire: AlpacaAssetWire) -> Asset {
+    let overnight_tradable = wire.is_overnight_tradable();
     let broker_symbol = wire.symbol.trim().to_ascii_uppercase();
-    let asset_class = AssetClass::parse_str(&wire.asset_class);
-    let is_equity =
-        asset_class == AssetClass::UsEquity && !is_occ_option_symbol(&broker_symbol);
-    let has_overnight_attr = wire
-        .attributes
-        .iter()
-        .any(|a| a.trim().eq_ignore_ascii_case("overnight_tradable"));
-    let is_overnight_halted = wire
-        .attributes
-        .iter()
-        .any(|a| a.trim().eq_ignore_ascii_case("overnight_halted"));
-    let overnight_tradable = if !is_equity || !wire.tradable || is_overnight_halted {
-        false
-    } else {
-        match wire.overnight_tradable {
-            Some(explicit) => explicit,
-            None => has_overnight_attr,
-        }
-    };
+    let asset_class = AssetClass::parse_str(wire.asset_class.as_str());
     Asset {
         symbol: canonicalize_symbol(&broker_symbol),
         broker_symbol,
@@ -760,7 +542,7 @@ pub fn parse_alpaca_asset_json(raw_json: &str) -> Result<Asset, GatewayError> {
     Ok(map_alpaca_asset(wire))
 }
 
-/// Merge Alpaca `GET /v2/clock` with QuantVibe's deterministic 23/5 extended/overnight schedule.
+/// Merge Alpaca `GET /v2/clock` with deterministic 23/5 extended/overnight schedule.
 pub fn map_alpaca_clock(wire: AlpacaClockWire) -> Result<MarketClock, GatewayError> {
     merge_broker_clock_with_schedule(
         &wire.timestamp,
@@ -777,13 +559,11 @@ pub fn parse_alpaca_clock_json(raw_json: &str) -> Result<MarketClock, GatewayErr
     map_alpaca_clock(wire)
 }
 
-pub fn parse_alpaca_fills_json(
-    raw_json: &str,
+pub fn map_alpaca_fills(
+    raw: Vec<AlpacaFillActivityWire>,
     plugin_id: &str,
     symbol_filter: Option<&str>,
 ) -> Result<Vec<Fill>, GatewayError> {
-    let raw: Vec<AlpacaFillActivityWire> = serde_json::from_str(raw_json)
-        .map_err(|e| GatewayError::Parse(format!("invalid Alpaca fills JSON: {e}")))?;
     let target = symbol_filter.map(canonicalize_symbol);
     let mut out = Vec::with_capacity(raw.len());
     for a in raw {
@@ -806,6 +586,16 @@ pub fn parse_alpaca_fills_json(
         });
     }
     Ok(out)
+}
+
+pub fn parse_alpaca_fills_json(
+    raw_json: &str,
+    plugin_id: &str,
+    symbol_filter: Option<&str>,
+) -> Result<Vec<Fill>, GatewayError> {
+    let raw: Vec<AlpacaFillActivityWire> = serde_json::from_str(raw_json)
+        .map_err(|e| GatewayError::Parse(format!("invalid Alpaca fills JSON: {e}")))?;
+    map_alpaca_fills(raw, plugin_id, symbol_filter)
 }
 
 #[cfg(test)]

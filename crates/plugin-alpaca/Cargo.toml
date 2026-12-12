@@ -9,15 +9,17 @@ description = "WASM-ready Alpaca Trading API v2 broker plugin with strict Paper/
 
 [features]
 default = ["native"]
-native = ["gateway-core/native", "gateway-plugin-sdk/native", "dep:reqwest", "dep:tokio"]
+native = [
+    "alpaca-markets/http",
+    "gateway-core/native",
+    "gateway-plugin-sdk/native",
+]
 
 [dependencies]
+alpaca-markets = { git = "https://github.com/quant-vibe/alpaca.git", tag = "v0.2.0", default-features = false }
 async-trait.workspace = true
+chrono.workspace = true
 gateway-core = { path = "../gateway-core", default-features = false }
 gateway-plugin-sdk = { path = "../gateway-plugin-sdk", default-features = false }
-percent-encoding.workspace = true
-reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, optional = true }
-url.workspace = true

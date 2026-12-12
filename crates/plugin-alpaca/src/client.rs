@@ -1,15 +1,18 @@
-//! Async native Alpaca Trading API v2 client implementing [`BrokerPlugin`] with explicit
-//! broker-layer validation & wire customization hooks.
+//! Async native Alpaca Trading API v2 client implementing [`BrokerPlugin`] by delegating
+//! HTTP transport, authentication, error redaction, and endpoint calls to [`alpaca_markets::AlpacaClient`].
 
-use crate::config::AlpacaPluginConfig;
+use crate::config::{to_alpaca_env, AlpacaPluginConfig};
 use crate::wire::{
     build_alpaca_create_order_wire, build_alpaca_replace_order_wire, map_alpaca_account,
-    map_alpaca_asset, map_alpaca_clock, map_alpaca_order, map_alpaca_positions,
-    parse_alpaca_fills_json, to_alpaca_wire_symbol, validate_alpaca_broker_order,
-    AlpacaAccountWire, AlpacaAssetWire, AlpacaClockWire, AlpacaOrderWire, AlpacaPositionWire,
+    map_alpaca_asset, map_alpaca_clock, map_alpaca_fills, map_alpaca_order, map_alpaca_positions,
+    to_alpaca_wire_symbol, validate_alpaca_broker_order,
+};
+use alpaca_markets::{
+    is_real_alpaca_host, AlpacaClient, AlpacaClientConfig, AlpacaError, ListFillActivitiesParams,
+    ListOrdersParams, QueryOrderStatus, Quote, ALPACA_DATA_BASE_URL,
 };
 use async_trait::async_trait;
-use gateway_core::dlp::sanitize_error_body;
+use chrono::SecondsFormat;
 use gateway_core::{
     canonicalize_symbol, current_us_market_clock, is_occ_option_symbol, redact_secrets, Account,
     Asset, AssetClass, Fill, FillFilter, FixedDecimal, GatewayError, HealthStatus, LiveQuote,
@@ -20,29 +23,15 @@ use gateway_plugin_sdk::{
     BrokerPlugin, CredentialFieldSpec, PluginMetadata, PluginTransport, TradeUpdatesStreamSpec,
     PLUGIN_PROTOCOL_VERSION,
 };
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
-use reqwest::{Method, StatusCode};
-use serde::de::DeserializeOwned;
-use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Instant;
 
-const RFC3986_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
-
-fn encode_segment(raw: &str) -> String {
-    utf8_percent_encode(raw.trim(), RFC3986_UNRESERVED).to_string()
-}
-
-/// Built-in Alpaca Trading API v2 plugin.
+/// Built-in Alpaca Trading API v2 plugin backed by [`alpaca_markets::AlpacaClient`].
 pub struct AlpacaPlugin {
     config: AlpacaPluginConfig,
     base_url: String,
-    http: reqwest::Client,
+    client: AlpacaClient,
 }
 
 impl fmt::Debug for AlpacaPlugin {
@@ -54,23 +43,108 @@ impl fmt::Debug for AlpacaPlugin {
     }
 }
 
+fn parse_non_transient_4xx(msg: &str) -> Option<u16> {
+    let rest = msg.strip_prefix("HTTP ")?;
+    let code_str = rest.split_whitespace().next()?;
+    let code = code_str.parse::<u16>().ok()?;
+    if (400..500).contains(&code) && !matches!(code, 408 | 429) {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+fn map_alpaca_error(err: AlpacaError, secrets: &[&str]) -> GatewayError {
+    match err {
+        AlpacaError::Auth(m) => GatewayError::Auth(redact_secrets(&m, secrets)),
+        AlpacaError::LiveExecutionLocked(m) => {
+            GatewayError::LiveExecutionLocked(redact_secrets(&m, secrets))
+        }
+        AlpacaError::InvalidEndpoint(m) => {
+            GatewayError::InvalidEndpoint(redact_secrets(&m, secrets))
+        }
+        AlpacaError::Validation(m) => GatewayError::Validation(redact_secrets(&m, secrets)),
+        AlpacaError::NotFound(m) => GatewayError::NotFound(redact_secrets(&m, secrets)),
+        AlpacaError::Parse(m) => GatewayError::Parse(redact_secrets(&m, secrets)),
+        AlpacaError::RateLimited { message, .. } => {
+            GatewayError::Unavailable(redact_secrets(&message, secrets))
+        }
+        AlpacaError::OrderRejected { status, message } => GatewayError::OrderRejected {
+            status,
+            message: redact_secrets(&message, secrets),
+        },
+        AlpacaError::Http(m) => {
+            let clean = redact_secrets(&m, secrets);
+            if let Some(status) = parse_non_transient_4xx(&clean) {
+                GatewayError::OrderRejected {
+                    status,
+                    message: clean,
+                }
+            } else {
+                GatewayError::Unavailable(clean)
+            }
+        }
+    }
+}
+
+fn map_alpaca_quote(canon: String, q: Quote) -> Option<LiveQuote> {
+    let bid_price = FixedDecimal::from_f64_checked(q.bid_price)
+        .ok()
+        .filter(|p| p.is_positive());
+    let ask_price = FixedDecimal::from_f64_checked(q.ask_price)
+        .ok()
+        .filter(|p| p.is_positive());
+    let timestamp_utc = Some(q.timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+    if bid_price.is_none() && ask_price.is_none() && timestamp_utc.is_none() {
+        return None;
+    }
+    let two = FixedDecimal::from_i64(2).unwrap();
+    let last_price = match (bid_price, ask_price) {
+        (Some(b), Some(a)) if a >= b => b.checked_add(a).and_then(|s| s.checked_div(two)).ok(),
+        (Some(b), None) => Some(b),
+        (None, Some(a)) => Some(a),
+        _ => None,
+    };
+    Some(LiveQuote {
+        symbol: canon,
+        bid_price,
+        ask_price,
+        last_price,
+        timestamp_utc,
+    })
+}
+
 impl AlpacaPlugin {
     pub fn new(config: AlpacaPluginConfig) -> Result<Self, GatewayError> {
         let base_url = config.validate()?;
-        let http = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(format!(
-                "quantvibe-trade-gateway/{}",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .build()
-            .map_err(|e| GatewayError::Unavailable(format!("failed building HTTP client: {e}")))?;
+        let data_base_url = if is_real_alpaca_host(&base_url) {
+            ALPACA_DATA_BASE_URL.to_string()
+        } else {
+            base_url.clone()
+        };
+        let creds = config
+            .credentials
+            .to_alpaca_credentials(config.environment)?;
+        let secrets = [
+            config.credentials.api_key(),
+            config.credentials.api_secret(),
+        ];
+        let mut alpaca_cfg = AlpacaClientConfig::for_environment(
+            to_alpaca_env(config.environment),
+            creds,
+            config.environment.is_live(),
+        );
+        alpaca_cfg.trading_base_url = base_url.clone();
+        alpaca_cfg.data_base_url = data_base_url;
+        alpaca_cfg.allow_loopback_http = config.allow_loopback_http;
+        alpaca_cfg.connect_timeout = config.connect_timeout;
+        alpaca_cfg.request_timeout = config.request_timeout;
+
+        let client = AlpacaClient::new(alpaca_cfg).map_err(|e| map_alpaca_error(e, &secrets))?;
         Ok(Self {
             config,
             base_url,
-            http,
+            client,
         })
     }
 
@@ -79,131 +153,7 @@ impl AlpacaPlugin {
     }
 
     pub fn data_base_url(&self) -> String {
-        if let Ok(parsed) = url::Url::parse(&self.base_url) {
-            if let Some(host) = parsed.host_str() {
-                if host.eq_ignore_ascii_case("api.alpaca.markets")
-                    || host.eq_ignore_ascii_case("paper-api.alpaca.markets")
-                {
-                    return "https://data.alpaca.markets".to_string();
-                }
-            }
-        }
-        self.base_url.trim_end_matches('/').to_string()
-    }
-
-    async fn fetch_alpaca_quotes_chunk(
-        &self,
-        data_base: &str,
-        wire_syms: &[String],
-        feed: Option<&str>,
-    ) -> std::collections::BTreeMap<String, LiveQuote> {
-        #[derive(serde::Deserialize)]
-        struct LatestQuotesEnvelope {
-            #[serde(default)]
-            quotes: std::collections::BTreeMap<String, LatestQuoteItem>,
-        }
-        #[derive(serde::Deserialize)]
-        struct LatestQuoteItem {
-            #[serde(default)]
-            bp: Option<serde_json::Value>,
-            #[serde(default)]
-            ap: Option<serde_json::Value>,
-            #[serde(default)]
-            t: Option<String>,
-        }
-        fn parse_pos_dec(v: Option<&serde_json::Value>) -> Option<FixedDecimal> {
-            let val = v?;
-            if let Some(f) = val.as_f64() {
-                FixedDecimal::from_f64_checked(f)
-                    .ok()
-                    .filter(|p| p.is_positive())
-            } else if let Some(s) = val.as_str() {
-                FixedDecimal::from_str_exact(s)
-                    .ok()
-                    .filter(|p| p.is_positive())
-            } else {
-                None
-            }
-        }
-
-        let joined = wire_syms
-            .iter()
-            .map(|s| encode_segment(s))
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut url = format!("{data_base}/v2/stocks/quotes/latest?symbols={joined}");
-        if let Some(f) = feed {
-            url.push_str(&format!("&feed={}", encode_segment(f)));
-        }
-        let Ok(headers) = self.auth_headers() else {
-            return std::collections::BTreeMap::new();
-        };
-        let Ok(resp) = self.http.get(&url).headers(headers).send().await else {
-            return std::collections::BTreeMap::new();
-        };
-        if !resp.status().is_success() {
-            return std::collections::BTreeMap::new();
-        }
-        let Ok(body) = resp.text().await else {
-            return std::collections::BTreeMap::new();
-        };
-        let Ok(env) = serde_json::from_str::<LatestQuotesEnvelope>(&body) else {
-            return std::collections::BTreeMap::new();
-        };
-        let two = FixedDecimal::from_i64(2).unwrap();
-        let mut out = std::collections::BTreeMap::new();
-        for (sym, q) in env.quotes {
-            let canon = canonicalize_symbol(&sym);
-            if canon.is_empty() {
-                continue;
-            }
-            let bid_price = parse_pos_dec(q.bp.as_ref());
-            let ask_price = parse_pos_dec(q.ap.as_ref());
-            let timestamp_utc = q
-                .t
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty());
-            if bid_price.is_none() && ask_price.is_none() && timestamp_utc.is_none() {
-                continue;
-            }
-            let last_price = match (bid_price, ask_price) {
-                (Some(b), Some(a)) if a >= b => {
-                    b.checked_add(a).and_then(|s| s.checked_div(two)).ok()
-                }
-                (Some(b), None) => Some(b),
-                (None, Some(a)) => Some(a),
-                _ => None,
-            };
-            out.insert(
-                canon.clone(),
-                LiveQuote {
-                    symbol: canon,
-                    bid_price,
-                    ask_price,
-                    last_price,
-                    timestamp_utc,
-                },
-            );
-        }
-        out
-    }
-
-    fn auth_headers(&self) -> Result<HeaderMap, GatewayError> {
-        let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-
-        let mut key_hdr = HeaderValue::from_str(self.config.credentials.api_key())
-            .map_err(|_| GatewayError::Auth("invalid characters in Alpaca API key".to_string()))?;
-        key_hdr.set_sensitive(true);
-        headers.insert(HeaderName::from_static("apca-api-key-id"), key_hdr);
-
-        let mut sec_hdr = HeaderValue::from_str(self.config.credentials.api_secret()).map_err(
-            |_| GatewayError::Auth("invalid characters in Alpaca secret key".to_string()),
-        )?;
-        sec_hdr.set_sensitive(true);
-        headers.insert(HeaderName::from_static("apca-api-secret-key"), sec_hdr);
-        Ok(headers)
+        self.client.data_base_url().to_string()
     }
 
     fn secrets(&self) -> [&str; 2] {
@@ -213,87 +163,26 @@ impl AlpacaPlugin {
         ]
     }
 
-    async fn send_json<B: Serialize, T: DeserializeOwned>(
+    async fn fetch_alpaca_quotes_chunk(
         &self,
-        method: Method,
-        path: &str,
-        body: Option<&B>,
-        is_order_mutation: bool,
-    ) -> Result<T, GatewayError> {
-        let url = format!("{}{}", self.base_url, path);
-        let secrets = self.secrets();
-        let mut req = self.http.request(method, &url).headers(self.auth_headers()?);
-        if let Some(payload) = body {
-            req = req.json(payload);
-        }
-
-        let resp = req.send().await.map_err(|e| {
-            GatewayError::Unavailable(redact_secrets(
-                &format!("Alpaca transport error: {}", e.without_url()),
-                &secrets,
-            ))
-        })?;
-
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if status.is_success() {
-            return serde_json::from_str(&text).map_err(|e| {
-                GatewayError::Parse(format!(
-                    "failed decoding Alpaca response: {}",
-                    redact_secrets(&e.to_string(), &secrets)
-                ))
-            });
-        }
-        Err(self.map_http_error(status, &text, is_order_mutation))
-    }
-
-    async fn send_raw_text(&self, method: Method, path: &str) -> Result<String, GatewayError> {
-        let url = format!("{}{}", self.base_url, path);
-        let secrets = self.secrets();
-        let resp = self
-            .http
-            .request(method, &url)
-            .headers(self.auth_headers()?)
-            .send()
-            .await
-            .map_err(|e| {
-                GatewayError::Unavailable(redact_secrets(
-                    &format!("Alpaca transport error: {}", e.without_url()),
-                    &secrets,
-                ))
-            })?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if status.is_success() {
-            Ok(text)
-        } else {
-            Err(self.map_http_error(status, &text, false))
-        }
-    }
-
-    fn map_http_error(
-        &self,
-        status: StatusCode,
-        body: &str,
-        is_order_mutation: bool,
-    ) -> GatewayError {
-        let secrets = self.secrets();
-        let clean_body = sanitize_error_body(body, &secrets);
-        match status.as_u16() {
-            408 | 429 | 500..=599 => GatewayError::Unavailable(format!(
-                "Alpaca transient HTTP {}: {clean_body}",
-                status.as_u16()
-            )),
-            401 => GatewayError::Auth(format!("Alpaca HTTP 401 unauthorized: {clean_body}")),
-            403 if !is_order_mutation => {
-                GatewayError::Auth(format!("Alpaca HTTP 403 forbidden: {clean_body}"))
+        symbols: &[String],
+        feed: Option<&str>,
+    ) -> BTreeMap<String, LiveQuote> {
+        let refs: Vec<&str> = symbols.iter().map(String::as_str).collect();
+        let Ok(quotes) = self.client.get_stock_latest_quotes(&refs, feed).await else {
+            return BTreeMap::new();
+        };
+        let mut out = BTreeMap::new();
+        for (sym, q) in quotes {
+            let canon = canonicalize_symbol(&sym);
+            if canon.is_empty() {
+                continue;
             }
-            404 => GatewayError::NotFound(format!("Alpaca HTTP 404 not found: {clean_body}")),
-            code => GatewayError::OrderRejected {
-                status: code,
-                message: clean_body,
-            },
+            if let Some(live) = map_alpaca_quote(canon.clone(), q) {
+                out.insert(canon, live);
+            }
         }
+        out
     }
 }
 
@@ -371,41 +260,39 @@ impl BrokerPlugin for AlpacaPlugin {
     }
 
     async fn get_clock(&self) -> Result<MarketClock, GatewayError> {
-        let wire: AlpacaClockWire = self
-            .send_json::<(), _>(Method::GET, "/v2/clock", None, false)
-            .await?;
+        let secrets = self.secrets();
+        let wire = self
+            .client
+            .get_clock()
+            .await
+            .map_err(|e| map_alpaca_error(e, &secrets))?;
         map_alpaca_clock(wire)
     }
 
     async fn get_latest_quotes(&self, symbols: &[String]) -> Result<Vec<LiveQuote>, GatewayError> {
-        let mut wire_syms: Vec<String> = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
+        let mut canon_syms: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
         for raw in symbols {
             let canon = canonicalize_symbol(raw);
             if canon.is_empty() || is_occ_option_symbol(&canon) {
                 continue;
             }
             if seen.insert(canon.clone()) {
-                wire_syms.push(to_alpaca_wire_symbol(&canon, None));
+                canon_syms.push(canon);
             }
         }
-        if wire_syms.is_empty() {
+        if canon_syms.is_empty() {
             return Ok(Vec::new());
         }
 
-        let data_base = self.data_base_url();
         let is_overnight =
             current_us_market_clock(ScheduleMode::Mode23_5).session_phase == "overnight";
-        let mut merged = std::collections::BTreeMap::new();
-        for chunk in wire_syms.chunks(25) {
-            let mut chunk_quotes = self
-                .fetch_alpaca_quotes_chunk(&data_base, chunk, None)
-                .await;
+        let mut merged = BTreeMap::new();
+        for chunk in canon_syms.chunks(25) {
+            let mut chunk_quotes = self.fetch_alpaca_quotes_chunk(chunk, None).await;
             if is_overnight {
                 // Best-effort Blue Ocean ATS overnight feed merge when available on the account.
-                let boats_quotes = self
-                    .fetch_alpaca_quotes_chunk(&data_base, chunk, Some("boats"))
-                    .await;
+                let boats_quotes = self.fetch_alpaca_quotes_chunk(chunk, Some("boats")).await;
                 for (sym, bq) in boats_quotes {
                     let replace = match chunk_quotes.get(&sym) {
                         None => true,
@@ -422,9 +309,12 @@ impl BrokerPlugin for AlpacaPlugin {
     }
 
     async fn get_account(&self) -> Result<Account, GatewayError> {
-        let wire: AlpacaAccountWire = self
-            .send_json::<(), _>(Method::GET, "/v2/account", None, false)
-            .await?;
+        let secrets = self.secrets();
+        let wire = self
+            .client
+            .get_account()
+            .await
+            .map_err(|e| map_alpaca_error(e, &secrets))?;
         map_alpaca_account(
             wire,
             &self.config.plugin_id,
@@ -434,57 +324,74 @@ impl BrokerPlugin for AlpacaPlugin {
     }
 
     async fn list_positions(&self) -> Result<Vec<Position>, GatewayError> {
-        let raw: Vec<AlpacaPositionWire> = self
-            .send_json::<(), _>(Method::GET, "/v2/positions", None, false)
-            .await?;
+        let secrets = self.secrets();
+        let raw = self
+            .client
+            .list_positions()
+            .await
+            .map_err(|e| map_alpaca_error(e, &secrets))?;
         map_alpaca_positions(raw)
     }
 
     async fn list_orders(&self, filter: &OrderFilter) -> Result<Vec<Order>, GatewayError> {
-        let status = filter
+        let status = match filter
             .status
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("all");
-        let limit = filter.limit.unwrap_or(100).clamp(1, 500);
-        let mut path = format!(
-            "/v2/orders?status={}&limit={limit}&direction=desc&nested=true",
-            encode_segment(status)
-        );
-        if !filter.symbols.is_empty() {
-            let wire_syms: Vec<String> = filter
-                .symbols
-                .iter()
-                .map(|s| to_alpaca_wire_symbol(s, None))
-                .collect();
-            path.push_str(&format!("&symbols={}", encode_segment(&wire_syms.join(","))));
-        }
-
-        let raw: Vec<AlpacaOrderWire> = self
-            .send_json::<(), _>(Method::GET, &path, None, false)
-            .await?;
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("open") => QueryOrderStatus::Open,
+            Some("closed") => QueryOrderStatus::Closed,
+            _ => QueryOrderStatus::All,
+        };
+        let params = ListOrdersParams {
+            status,
+            limit: filter.limit.unwrap_or(100).clamp(1, 500) as u16,
+            after: None,
+            until: None,
+            direction: Some("desc".to_string()),
+            nested: true,
+            symbols: filter.symbols.clone(),
+        };
+        let secrets = self.secrets();
+        let raw = self
+            .client
+            .list_orders(&params)
+            .await
+            .map_err(|e| map_alpaca_error(e, &secrets))?;
         raw.into_iter()
             .map(|w| map_alpaca_order(w, &self.config.plugin_id))
             .collect()
     }
 
     async fn list_fills(&self, filter: &FillFilter) -> Result<Vec<Fill>, GatewayError> {
-        let page_size = filter.limit.unwrap_or(100).clamp(1, 100);
-        let path = format!("/v2/account/activities/FILL?direction=desc&page_size={page_size}");
-        let raw_json = self.send_raw_text(Method::GET, &path).await?;
-        parse_alpaca_fills_json(&raw_json, &self.config.plugin_id, filter.symbol.as_deref())
+        let params = ListFillActivitiesParams {
+            direction: Some("desc".to_string()),
+            page_size: Some(filter.limit.unwrap_or(100).clamp(1, 100) as u16),
+            ..ListFillActivitiesParams::default()
+        };
+        let secrets = self.secrets();
+        let raw = self
+            .client
+            .list_fill_activities(&params)
+            .await
+            .map_err(|e| map_alpaca_error(e, &secrets))?;
+        map_alpaca_fills(raw, &self.config.plugin_id, filter.symbol.as_deref())
     }
 
     async fn get_asset(&self, symbol: &str) -> Result<Asset, GatewayError> {
         let wire_sym = to_alpaca_wire_symbol(symbol, None);
         if wire_sym.is_empty() {
-            return Err(GatewayError::Validation("symbol must not be empty".to_string()));
+            return Err(GatewayError::Validation(
+                "symbol must not be empty".to_string(),
+            ));
         }
-        let path = format!("/v2/assets/{}", encode_segment(&wire_sym));
-        let wire: AlpacaAssetWire = self
-            .send_json::<(), _>(Method::GET, &path, None, false)
-            .await?;
+        let secrets = self.secrets();
+        let wire = self
+            .client
+            .get_asset(&wire_sym)
+            .await
+            .map_err(|e| map_alpaca_error(e, &secrets))?;
         Ok(map_alpaca_asset(wire))
     }
 
@@ -493,9 +400,12 @@ impl BrokerPlugin for AlpacaPlugin {
             .live_locks
             .validate(self.config.environment, self.config.environment)?;
         let payload = build_alpaca_create_order_wire(request);
-        let wire: AlpacaOrderWire = self
-            .send_json(Method::POST, "/v2/orders", Some(&payload), true)
-            .await?;
+        let secrets = self.secrets();
+        let wire = self
+            .client
+            .submit_order(&payload)
+            .await
+            .map_err(|e| map_alpaca_error(e, &secrets))?;
         map_alpaca_order(wire, &self.config.plugin_id)
     }
 
@@ -506,27 +416,11 @@ impl BrokerPlugin for AlpacaPlugin {
                 "order_id must not be empty".to_string(),
             ));
         }
-        let url = format!("{}/v2/orders/{}", self.base_url, encode_segment(clean));
         let secrets = self.secrets();
-        let resp = self
-            .http
-            .delete(&url)
-            .headers(self.auth_headers()?)
-            .send()
+        self.client
+            .cancel_order(clean)
             .await
-            .map_err(|e| {
-                GatewayError::Unavailable(redact_secrets(
-                    &format!("Alpaca cancel transport error: {}", e.without_url()),
-                    &secrets,
-                ))
-            })?;
-
-        let status = resp.status();
-        if status.is_success() || status == StatusCode::NO_CONTENT {
-            return Ok(());
-        }
-        let body = resp.text().await.unwrap_or_default();
-        Err(self.map_http_error(status, &body, true))
+            .map_err(|e| map_alpaca_error(e, &secrets))
     }
 
     async fn replace_order(
@@ -544,10 +438,12 @@ impl BrokerPlugin for AlpacaPlugin {
             ));
         }
         let payload = build_alpaca_replace_order_wire(request);
-        let path = format!("/v2/orders/{}", encode_segment(clean));
-        let wire: AlpacaOrderWire = self
-            .send_json(Method::PATCH, &path, Some(&payload), true)
-            .await?;
+        let secrets = self.secrets();
+        let wire = self
+            .client
+            .replace_order(clean, &payload)
+            .await
+            .map_err(|e| map_alpaca_error(e, &secrets))?;
         map_alpaca_order(wire, &self.config.plugin_id)
     }
 
@@ -561,17 +457,11 @@ impl BrokerPlugin for AlpacaPlugin {
                 "client_order_id must not be empty".to_string(),
             ));
         }
-        let path = format!(
-            "/v2/orders:by_client_order_id?client_order_id={}",
-            encode_segment(clean)
-        );
-        match self
-            .send_json::<(), AlpacaOrderWire>(Method::GET, &path, None, false)
-            .await
-        {
+        let secrets = self.secrets();
+        match self.client.get_order_by_client_id(clean).await {
             Ok(wire) => Ok(Some(map_alpaca_order(wire, &self.config.plugin_id)?)),
-            Err(GatewayError::NotFound(_)) => Ok(None),
-            Err(other) => Err(other),
+            Err(AlpacaError::NotFound(_)) => Ok(None),
+            Err(other) => Err(map_alpaca_error(other, &secrets)),
         }
     }
 
@@ -589,5 +479,51 @@ impl BrokerPlugin for AlpacaPlugin {
             api_key: SecretString::new(self.config.credentials.api_key()),
             api_secret: SecretString::new(self.config.credentials.api_secret()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_alpaca_errors_and_redacts_secrets() {
+        let key_canary = "PKTESTKEY00000000";
+        let sec_canary = "example-alpaca-val-0000";
+        let secrets = [key_canary, sec_canary];
+        let err = map_alpaca_error(
+            AlpacaError::Auth(format!("bad key {key_canary} / {sec_canary}")),
+            &secrets,
+        );
+        assert!(matches!(err, GatewayError::Auth(_)));
+        let msg = err.to_string();
+        assert!(!msg.contains(key_canary));
+        assert!(!msg.contains(sec_canary));
+
+        assert!(matches!(
+            map_alpaca_error(
+                AlpacaError::RateLimited {
+                    retry_after_secs: Some(5),
+                    message: "HTTP 429 rate limited".to_string(),
+                },
+                &secrets,
+            ),
+            GatewayError::Unavailable(_)
+        ));
+        assert!(matches!(
+            map_alpaca_error(AlpacaError::Http("HTTP 408 timeout".to_string()), &secrets),
+            GatewayError::Unavailable(_)
+        ));
+        assert!(matches!(
+            map_alpaca_error(AlpacaError::Http("HTTP 503 upstream".to_string()), &secrets),
+            GatewayError::Unavailable(_)
+        ));
+        assert!(matches!(
+            map_alpaca_error(
+                AlpacaError::Http("HTTP 422 on GET /v2/orders: invalid".to_string()),
+                &secrets
+            ),
+            GatewayError::OrderRejected { status: 422, .. }
+        ));
     }
 }
