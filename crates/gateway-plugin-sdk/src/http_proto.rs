@@ -2,117 +2,37 @@
 //! broker plugin adapter — works with BOTH local sidecars AND **Cloudflare Workers**!
 
 use crate::contract::{BrokerPlugin, PluginManifest, PluginMetadata, PLUGIN_PROTOCOL_VERSION};
-use crate::proto_rpc::proto_error_to_gateway;
+use crate::proto_rpc::{proto_error_to_gateway, MAX_PROTO_FRAME_BYTES};
 use async_trait::async_trait;
 use gateway_core::proto::{
-    decode_proto, encode_proto, PluginRpcRequest, PluginRpcRequestPayload, PluginRpcResponse,
-    PluginRpcResponsePayload, ProtoCancelOrderRequest, ProtoEmpty, ProtoGetAssetRequest,
-    ProtoGetClockRequest, ProtoGetOrderByClientIdRequest, ProtoListFillsRequest,
-    ProtoListOrdersRequest, ProtoReplaceOrderRequest, ProtoSubmitOrderRequest,
-    CONTENT_TYPE_PROTOBUF,
+    decode_proto, encode_proto, proto_replace_order_request_from_domain, PluginRpcRequest,
+    PluginRpcRequestPayload, PluginRpcResponse, PluginRpcResponsePayload, ProtoCancelOrderRequest,
+    ProtoEmpty, ProtoGetAssetRequest, ProtoGetClockRequest, ProtoGetOrderByClientIdRequest,
+    ProtoListFillsRequest, ProtoListOrdersRequest, ProtoSubmitOrderRequest,
 };
 use gateway_core::{
     redact_secrets, Account, Asset, Fill, FillFilter, GatewayError, HealthStatus, MarketClock,
     Order, OrderFilter, OrderRequest, Position, ReplaceOrderRequest, SecretString,
 };
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use proto_plugin_transport::{
+    validate_plugin_url, HeaderMap, HeaderName, HeaderValue, HttpClientConfig, HttpProtobufClient,
+    TransportError, UrlPolicy, DEFAULT_ERROR_BODY_PREVIEW_BYTES,
+};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use url::{Host, Url};
 
 const DEFAULT_HTTP_PLUGIN_TIMEOUT_MS: u64 = 15_000;
-
-fn is_strict_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => {
-            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-        Some(Host::Domain(d)) => {
-            d.eq_ignore_ascii_case("localhost") || d.to_ascii_lowercase().ends_with(".localhost")
-        }
-        None => false,
-    }
-}
-
-fn is_forbidden_metadata_or_link_local(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(ip)) => {
-            ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast()
-        }
-        Some(Host::Ipv6(ip)) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                if v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast()
-                {
-                    return true;
-                }
-            }
-            ip.is_unspecified() || ip.is_multicast() || ((ip.segments()[0] & 0xffc0) == 0xfe80)
-        }
-        Some(Host::Domain(d)) => {
-            let lower = d.to_ascii_lowercase();
-            lower == "metadata"
-                || lower == "metadata.internal"
-                || lower == "instance-data"
-                || lower.ends_with(".internal")
-        }
-        None => true,
-    }
-}
 
 /// Strictly validate an external HTTP(S) / Cloudflare Worker Protobuf plugin endpoint URL.
 pub fn validate_http_plugin_url(
     raw: &str,
     allow_loopback_http: bool,
 ) -> Result<String, GatewayError> {
-    let trimmed = raw.trim();
-    let parsed = Url::parse(trimmed).map_err(|e| {
-        GatewayError::InvalidEndpoint(format!(
-            "invalid HTTP plugin endpoint URL: {}",
-            redact_secrets(&e.to_string(), &[])
-        ))
-    })?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(GatewayError::InvalidEndpoint(
-            "HTTP plugin endpoint URL must not embed credentials".to_string(),
-        ));
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(GatewayError::InvalidEndpoint(
-            "HTTP plugin endpoint URL must not contain query or fragment".to_string(),
-        ));
-    }
-    let host = parsed.host_str().ok_or_else(|| {
-        GatewayError::InvalidEndpoint("HTTP plugin endpoint URL missing host".to_string())
-    })?;
-    if host.ends_with('.') {
-        return Err(GatewayError::InvalidEndpoint(
-            "HTTP plugin endpoint host must not end with trailing dot".to_string(),
-        ));
-    }
-    if is_forbidden_metadata_or_link_local(&parsed) {
-        return Err(GatewayError::InvalidEndpoint(
-            "refusing link-local or metadata HTTP plugin endpoint (SSRF protection)".to_string(),
-        ));
-    }
-    if is_strict_loopback(&parsed) && !allow_loopback_http {
-        return Err(GatewayError::InvalidEndpoint(
-            "refusing loopback HTTP plugin endpoint unless allow_loopback_http is enabled"
-                .to_string(),
-        ));
-    }
-
-    match parsed.scheme() {
-        "https" => Ok(trimmed.to_string()),
-        "http" if allow_loopback_http && is_strict_loopback(&parsed) => Ok(trimmed.to_string()),
-        other => Err(GatewayError::InvalidEndpoint(format!(
-            "disallowed HTTP plugin endpoint scheme {other:?} for host {host:?}"
-        ))),
-    }
+    let policy = UrlPolicy::strict().with_allow_loopback_http(allow_loopback_http);
+    validate_plugin_url(raw, &policy)
+        .map(|_| raw.trim().to_string())
+        .map_err(|e| GatewayError::InvalidEndpoint(redact_secrets(&e.to_string(), &[])))
 }
 
 /// Client adapter calling a remote HTTP(S) or Cloudflare Worker Protobuf plugin (`POST` `application/x-protobuf`).
@@ -120,7 +40,7 @@ pub struct HttpProtobufPlugin {
     metadata: PluginMetadata,
     endpoint_url: String,
     bearer_token: Option<SecretString>,
-    http: reqwest::Client,
+    http: HttpProtobufClient,
     next_id: AtomicU64,
 }
 
@@ -149,18 +69,20 @@ impl HttpProtobufPlugin {
                 .timeout_ms
                 .unwrap_or(DEFAULT_HTTP_PLUGIN_TIMEOUT_MS),
         );
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(format!(
+        let config = HttpClientConfig::default()
+            .with_url_policy(
+                UrlPolicy::strict().with_allow_loopback_http(manifest.allow_loopback_http),
+            )
+            .with_connect_timeout(Duration::from_secs(5))
+            .with_timeout(timeout)
+            .with_max_response_bytes(MAX_PROTO_FRAME_BYTES)
+            .with_user_agent(format!(
                 "quantvibe-trade-gateway/{}",
                 env!("CARGO_PKG_VERSION")
-            ))
-            .build()
-            .map_err(|e| {
-                GatewayError::PluginProtocol(format!("failed building HTTP client: {e}"))
-            })?;
+            ));
+        let http = HttpProtobufClient::new(config).map_err(|e| {
+            GatewayError::PluginProtocol(format!("failed building HTTP client: {e}"))
+        })?;
 
         Ok(Self {
             metadata: manifest.to_metadata(),
@@ -173,15 +95,13 @@ impl HttpProtobufPlugin {
 
     fn build_headers(&self) -> Result<HeaderMap, GatewayError> {
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE_PROTOBUF));
-        headers.insert(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_PROTOBUF));
         if let Some(ref tok) = self.bearer_token {
             let mut val = HeaderValue::from_str(&format!("Bearer {}", tok.expose_secret()))
                 .map_err(|_| {
                     GatewayError::Auth("invalid characters in HTTP plugin bearer token".to_string())
                 })?;
             val.set_sensitive(true);
-            headers.insert(AUTHORIZATION, val);
+            headers.insert(HeaderName::from_static("authorization"), val);
         }
         Ok(headers)
     }
@@ -205,30 +125,40 @@ impl HttpProtobufPlugin {
             .map(|s| vec![s.expose_secret()])
             .unwrap_or_default();
 
+        let headers = self.build_headers()?;
         let resp = self
             .http
-            .post(&self.endpoint_url)
-            .headers(self.build_headers()?)
-            .body(encoded)
-            .send()
+            .post_bytes(&self.endpoint_url, encoded, Some(&headers))
             .await
-            .map_err(|e| {
-                GatewayError::Unavailable(redact_secrets(
-                    &format!("HTTP Protobuf plugin transport error: {}", e.without_url()),
+            .map_err(|e| match e {
+                TransportError::HttpStatus {
+                    status,
+                    body_preview,
+                } => {
+                    let snippet = String::from_utf8_lossy(&body_preview);
+                    GatewayError::Unavailable(format!(
+                        "HTTP Protobuf plugin returned {status}: {}",
+                        redact_secrets(&snippet, &secret_slice)
+                    ))
+                }
+                TransportError::InvalidUrl(msg) | TransportError::DisallowedHost(msg) => {
+                    GatewayError::InvalidEndpoint(redact_secrets(&msg, &secret_slice))
+                }
+                TransportError::DisallowedResolvedIp { .. } => {
+                    GatewayError::InvalidEndpoint(redact_secrets(&e.to_string(), &secret_slice))
+                }
+                TransportError::RedirectNotAllowed { .. }
+                | TransportError::ResponseTooLarge { .. } => {
+                    GatewayError::PluginProtocol(redact_secrets(&e.to_string(), &secret_slice))
+                }
+                other => GatewayError::Unavailable(redact_secrets(
+                    &format!("HTTP Protobuf plugin transport error: {other}"),
                     &secret_slice,
-                ))
+                )),
             })?;
 
-        let status = resp.status();
-        let bytes = resp.bytes().await.unwrap_or_default();
-        if status.as_u16() == 408 || status.as_u16() == 429 || status.is_server_error() {
-            let snippet = String::from_utf8_lossy(&bytes);
-            return Err(GatewayError::Unavailable(format!(
-                "HTTP Protobuf plugin returned {}: {}",
-                status.as_u16(),
-                redact_secrets(&snippet, &secret_slice)
-            )));
-        }
+        let status = resp.status;
+        let bytes = resp.body;
 
         // Decode structured Protobuf response envelope (even on 4xx if plugin returned PluginRpcResponse).
         if let Ok(rpc_resp) = decode_proto::<PluginRpcResponse>(&bytes) {
@@ -241,7 +171,7 @@ impl HttpProtobufPlugin {
             if let Some(PluginRpcResponsePayload::Error(err)) = rpc_resp.payload {
                 return Err(proto_error_to_gateway(err));
             }
-            if status.is_success() {
+            if (200..300).contains(&status) {
                 return rpc_resp.payload.ok_or_else(|| {
                     GatewayError::PluginProtocol(
                         "HTTP Protobuf RPC response missing payload".to_string(),
@@ -250,10 +180,10 @@ impl HttpProtobufPlugin {
             }
         }
 
-        let snippet = String::from_utf8_lossy(&bytes);
+        let preview = &bytes[..bytes.len().min(DEFAULT_ERROR_BODY_PREVIEW_BYTES)];
+        let snippet = String::from_utf8_lossy(preview);
         Err(GatewayError::PluginProtocol(format!(
-            "HTTP Protobuf plugin returned {}: {}",
-            status.as_u16(),
+            "HTTP Protobuf plugin returned {status}: {}",
             redact_secrets(&snippet, &secret_slice)
         )))
     }
@@ -266,9 +196,14 @@ impl BrokerPlugin for HttpProtobufPlugin {
     }
 
     async fn health(&self) -> Result<HealthStatus, GatewayError> {
-        match self.call(PluginRpcRequestPayload::Health(ProtoEmpty {})).await? {
+        match self
+            .call(PluginRpcRequestPayload::Health(ProtoEmpty {}))
+            .await?
+        {
             PluginRpcResponsePayload::Health(h) => Ok(h.into()),
-            _ => Err(GatewayError::PluginProtocol("unexpected HTTP Protobuf response for health".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected HTTP Protobuf response for health".into(),
+            )),
         }
     }
 
@@ -294,7 +229,9 @@ impl BrokerPlugin for HttpProtobufPlugin {
             .await?
         {
             PluginRpcResponsePayload::Account(a) => Account::try_from(a),
-            _ => Err(GatewayError::PluginProtocol("unexpected HTTP Protobuf response for get_account".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected HTTP Protobuf response for get_account".into(),
+            )),
         }
     }
 
@@ -306,7 +243,9 @@ impl BrokerPlugin for HttpProtobufPlugin {
             PluginRpcResponsePayload::Positions(p) => {
                 p.positions.into_iter().map(Position::try_from).collect()
             }
-            _ => Err(GatewayError::PluginProtocol("unexpected HTTP Protobuf response for list_positions".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected HTTP Protobuf response for list_positions".into(),
+            )),
         }
     }
 
@@ -320,7 +259,9 @@ impl BrokerPlugin for HttpProtobufPlugin {
             PluginRpcResponsePayload::Orders(o) => {
                 o.orders.into_iter().map(Order::try_from).collect()
             }
-            _ => Err(GatewayError::PluginProtocol("unexpected HTTP Protobuf response for list_orders".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected HTTP Protobuf response for list_orders".into(),
+            )),
         }
     }
 
@@ -332,7 +273,9 @@ impl BrokerPlugin for HttpProtobufPlugin {
             .await?
         {
             PluginRpcResponsePayload::Fills(f) => f.fills.into_iter().map(Fill::try_from).collect(),
-            _ => Err(GatewayError::PluginProtocol("unexpected HTTP Protobuf response for list_fills".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected HTTP Protobuf response for list_fills".into(),
+            )),
         }
     }
 
@@ -344,7 +287,9 @@ impl BrokerPlugin for HttpProtobufPlugin {
             .await?
         {
             PluginRpcResponsePayload::Asset(a) => Ok(a.into()),
-            _ => Err(GatewayError::PluginProtocol("unexpected HTTP Protobuf response for get_asset".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected HTTP Protobuf response for get_asset".into(),
+            )),
         }
     }
 
@@ -356,7 +301,9 @@ impl BrokerPlugin for HttpProtobufPlugin {
             .await?
         {
             PluginRpcResponsePayload::Order(o) => Order::try_from(o),
-            _ => Err(GatewayError::PluginProtocol("unexpected HTTP Protobuf response for submit_order".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected HTTP Protobuf response for submit_order".into(),
+            )),
         }
     }
 
@@ -370,7 +317,9 @@ impl BrokerPlugin for HttpProtobufPlugin {
             .await?
         {
             PluginRpcResponsePayload::CancelOrder(_) => Ok(()),
-            _ => Err(GatewayError::PluginProtocol("unexpected HTTP Protobuf response for cancel_order".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected HTTP Protobuf response for cancel_order".into(),
+            )),
         }
     }
 
@@ -381,12 +330,14 @@ impl BrokerPlugin for HttpProtobufPlugin {
     ) -> Result<Order, GatewayError> {
         match self
             .call(PluginRpcRequestPayload::ReplaceOrder(
-                ProtoReplaceOrderRequest::from_domain(order_id, request),
+                proto_replace_order_request_from_domain(order_id, request),
             ))
             .await?
         {
             PluginRpcResponsePayload::Order(o) => Order::try_from(o),
-            _ => Err(GatewayError::PluginProtocol("unexpected HTTP Protobuf response for replace_order".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected HTTP Protobuf response for replace_order".into(),
+            )),
         }
     }
 

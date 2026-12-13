@@ -1,12 +1,12 @@
-//! Hand-verified `prost::Message` wire definitions matching
-//! `proto/quantvibe/trade_gateway/v1/trade_gateway.proto` tag-for-tag.
+//! Domain conversions and `GatewayError`-typed decode helpers wrapping the canonical
+//! [`quantvibe_trade_gateway_proto`] wire definitions (from `quant-vibe/api`).
 //!
-//! Uses exact fixed-point `10^-9` [`DecimalValue`] (`int64 units` + `int32 nanos`) — zero floating
-//! point precision drift, zero external `protoc` build dependency, and 100% compatible with both
-//! native Linux/macOS/Windows targets and `wasm32-unknown-unknown` (Cloudflare Workers / Queues).
+//! All 56 wire messages, enums, and RPC oneofs are re-exported directly from
+//! `quantvibe_trade_gateway_proto` so downstream callers keep a stable `gateway_core::proto::*`
+//! import path with zero duplicated struct definitions.
 
 use crate::alerts::{TradeAlert, TradeAlertKind};
-use crate::decimal::{DecimalError, FixedDecimal, NANOS_PER_UNIT};
+use crate::decimal::{DecimalError, FixedDecimal};
 use crate::error::GatewayError;
 use crate::policy::KillSwitchState;
 use crate::preferences::{ApprovalStatus, PendingApprovalOrder, UserTradingPreferences};
@@ -18,57 +18,44 @@ use crate::types::{
 };
 use crate::vault::CredentialStatus;
 use prost::Message;
-use std::collections::HashMap;
 
-/// Standard HTTP Content-Type for binary Protobuf RPC and REST payloads.
-pub const CONTENT_TYPE_PROTOBUF: &str = "application/x-protobuf";
+pub use quantvibe_trade_gateway_proto::{
+    encode_proto, DecimalValue, DecimalValueError, FillAuditEvent, PluginRpcRequest,
+    PluginRpcRequestPayload, PluginRpcResponse, PluginRpcResponsePayload, ProtoAccount, ProtoAsset,
+    ProtoAssetClass, ProtoCancelOrderRequest, ProtoCancelOrderResponse, ProtoCredentialFieldSpec,
+    ProtoCredentialStatus, ProtoEmpty, ProtoExecutionEnvironment, ProtoFill, ProtoGatewayRpcError,
+    ProtoGetAssetRequest, ProtoGetClockRequest, ProtoGetClockResponse,
+    ProtoGetOrderByClientIdRequest, ProtoGetOrderByClientIdResponse, ProtoHealthStatus,
+    ProtoKillSwitchRequest, ProtoKillSwitchState, ProtoListApprovalsResponse,
+    ProtoListCredentialsStatusResponse, ProtoListFillsRequest, ProtoListFillsResponse,
+    ProtoListOrdersRequest, ProtoListOrdersResponse, ProtoListPluginsResponse,
+    ProtoListPositionsResponse, ProtoListTradeAlertsResponse, ProtoMarketClock, ProtoOrder,
+    ProtoOrderClass, ProtoOrderSide, ProtoOrderStatus, ProtoOrderType, ProtoPendingApprovalOrder,
+    ProtoPluginCapabilities, ProtoPluginMetadata, ProtoPluginTransport, ProtoPosition,
+    ProtoPositionIntent, ProtoQuote, ProtoQuotesResponse, ProtoReplaceOrderRequest,
+    ProtoStopLossSpec, ProtoSubmitOrderRequest, ProtoTakeProfitSpec, ProtoTimeInForce,
+    ProtoTradeAlert, ProtoUserTradingPreferences, UtcTimestamp, CONTENT_TYPE_PROTOBUF,
+};
 
-/// Exact fixed-point decimal (`value = units + nanos * 10^-9`).
-/// Wire-compatible with `quantvibe.v1.DecimalValue`.
-#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
-pub struct DecimalValue {
-    #[prost(int64, tag = "1")]
-    pub units: i64,
-    #[prost(int32, tag = "2")]
-    pub nanos: i32,
+/// Convert a [`FixedDecimal`] into a wire [`DecimalValue`].
+pub fn decimal_from_fixed(v: FixedDecimal) -> Result<DecimalValue, DecimalError> {
+    DecimalValue::from_scaled_nanos(v.scaled_nanos()).map_err(|_| DecimalError::Overflow)
 }
 
-impl DecimalValue {
-    pub fn from_fixed(v: FixedDecimal) -> Result<Self, DecimalError> {
-        let raw = v.scaled_nanos();
-        let units_i128 = raw / NANOS_PER_UNIT;
-        let nanos_i128 = raw % NANOS_PER_UNIT;
-        let units = i64::try_from(units_i128).map_err(|_| DecimalError::Overflow)?;
-        Ok(Self {
-            units,
-            nanos: nanos_i128 as i32,
-        })
-    }
-
-    pub fn to_fixed(self) -> Result<FixedDecimal, DecimalError> {
-        if self.nanos.abs() > 999_999_999 {
-            return Err(DecimalError::InvalidFormat(format!(
-                "DecimalValue nanos out of range: {}",
-                self.nanos
-            )));
+/// Validate and convert a wire [`DecimalValue`] into a [`FixedDecimal`].
+pub fn decimal_to_fixed(v: DecimalValue) -> Result<FixedDecimal, DecimalError> {
+    let scaled = v.to_scaled_nanos().map_err(|e| match e {
+        DecimalValueError::Overflow => DecimalError::Overflow,
+        DecimalValueError::NanosOutOfRange(_) | DecimalValueError::SignMismatch { .. } => {
+            DecimalError::InvalidFormat(e.to_string())
         }
-        if (self.units > 0 && self.nanos < 0) || (self.units < 0 && self.nanos > 0) {
-            return Err(DecimalError::InvalidFormat(format!(
-                "DecimalValue sign mismatch: units={}, nanos={}",
-                self.units, self.nanos
-            )));
-        }
-        let total = (self.units as i128)
-            .checked_mul(NANOS_PER_UNIT)
-            .and_then(|u| u.checked_add(self.nanos as i128))
-            .ok_or(DecimalError::Overflow)?;
-        Ok(FixedDecimal::from_scaled_nanos(total))
-    }
+    })?;
+    Ok(FixedDecimal::from_scaled_nanos(scaled))
 }
 
 impl From<FixedDecimal> for DecimalValue {
     fn from(v: FixedDecimal) -> Self {
-        Self::from_fixed(v).unwrap_or(Self { units: 0, nanos: 0 })
+        decimal_from_fixed(v).unwrap_or(Self { units: 0, nanos: 0 })
     }
 }
 
@@ -76,7 +63,7 @@ impl TryFrom<DecimalValue> for FixedDecimal {
     type Error = GatewayError;
 
     fn try_from(v: DecimalValue) -> Result<Self, Self::Error> {
-        v.to_fixed()
+        decimal_to_fixed(v)
             .map_err(|e| GatewayError::Parse(format!("invalid protobuf DecimalValue: {e}")))
     }
 }
@@ -99,22 +86,6 @@ fn req_proto_to_dec(opt: Option<DecimalValue>) -> Result<FixedDecimal, GatewayEr
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
-pub struct UtcTimestamp {
-    #[prost(int64, tag = "1")]
-    pub seconds: i64,
-    #[prost(int32, tag = "2")]
-    pub nanos: i32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
-#[repr(i32)]
-pub enum ProtoExecutionEnvironment {
-    Unspecified = 0,
-    Paper = 1,
-    Live = 2,
-}
-
 impl From<ExecutionEnvironment> for ProtoExecutionEnvironment {
     fn from(v: ExecutionEnvironment) -> Self {
         match v {
@@ -124,60 +95,39 @@ impl From<ExecutionEnvironment> for ProtoExecutionEnvironment {
     }
 }
 
-impl ProtoExecutionEnvironment {
-    pub fn to_domain(raw: i32) -> ExecutionEnvironment {
-        match Self::try_from(raw) {
-            Ok(Self::Live) => ExecutionEnvironment::Live,
-            _ => ExecutionEnvironment::Paper,
-        }
+/// Convert a raw `ProtoExecutionEnvironment` `i32` enum value into [`ExecutionEnvironment`].
+pub fn proto_execution_environment_to_domain(raw: i32) -> ExecutionEnvironment {
+    match ProtoExecutionEnvironment::try_from(raw) {
+        Ok(ProtoExecutionEnvironment::Live) => ExecutionEnvironment::Live,
+        _ => ExecutionEnvironment::Paper,
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
-#[repr(i32)]
-pub enum ProtoAssetClass {
-    Unspecified = 0,
-    UsEquity = 1,
-    UsOption = 2,
-    Crypto = 3,
-    Other = 4,
-}
-
-impl ProtoAssetClass {
-    pub fn from_domain(ac: &AssetClass) -> (i32, String) {
-        match ac {
-            AssetClass::UsEquity => (Self::UsEquity as i32, String::new()),
-            AssetClass::UsOption => (Self::UsOption as i32, String::new()),
-            AssetClass::Crypto => (Self::Crypto as i32, String::new()),
-            AssetClass::Other(s) => (Self::Other as i32, s.clone()),
-        }
-    }
-
-    pub fn to_domain(raw: i32, other: String) -> AssetClass {
-        match Self::try_from(raw) {
-            Ok(Self::UsOption) => AssetClass::UsOption,
-            Ok(Self::Crypto) => AssetClass::Crypto,
-            Ok(Self::Other) if !other.is_empty() => AssetClass::Other(other),
-            _ => AssetClass::UsEquity,
-        }
-    }
-
-    pub fn to_opt_domain(raw: i32) -> Option<AssetClass> {
-        match Self::try_from(raw) {
-            Ok(Self::UsEquity) => Some(AssetClass::UsEquity),
-            Ok(Self::UsOption) => Some(AssetClass::UsOption),
-            Ok(Self::Crypto) => Some(AssetClass::Crypto),
-            _ => None,
-        }
+fn asset_class_to_proto(ac: &AssetClass) -> (i32, String) {
+    match ac {
+        AssetClass::UsEquity => (ProtoAssetClass::UsEquity as i32, String::new()),
+        AssetClass::UsOption => (ProtoAssetClass::UsOption as i32, String::new()),
+        AssetClass::Crypto => (ProtoAssetClass::Crypto as i32, String::new()),
+        AssetClass::Other(s) => (ProtoAssetClass::Other as i32, s.clone()),
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
-#[repr(i32)]
-pub enum ProtoOrderSide {
-    Unspecified = 0,
-    Buy = 1,
-    Sell = 2,
+fn asset_class_from_proto(raw: i32, other: String) -> AssetClass {
+    match ProtoAssetClass::try_from(raw) {
+        Ok(ProtoAssetClass::UsOption) => AssetClass::UsOption,
+        Ok(ProtoAssetClass::Crypto) => AssetClass::Crypto,
+        Ok(ProtoAssetClass::Other) if !other.is_empty() => AssetClass::Other(other),
+        _ => AssetClass::UsEquity,
+    }
+}
+
+fn asset_class_opt_from_proto(raw: i32) -> Option<AssetClass> {
+    match ProtoAssetClass::try_from(raw) {
+        Ok(ProtoAssetClass::UsEquity) => Some(AssetClass::UsEquity),
+        Ok(ProtoAssetClass::UsOption) => Some(AssetClass::UsOption),
+        Ok(ProtoAssetClass::Crypto) => Some(AssetClass::Crypto),
+        _ => None,
+    }
 }
 
 impl From<OrderSide> for ProtoOrderSide {
@@ -189,25 +139,12 @@ impl From<OrderSide> for ProtoOrderSide {
     }
 }
 
-impl ProtoOrderSide {
-    pub fn to_domain(raw: i32) -> Result<OrderSide, GatewayError> {
-        match Self::try_from(raw) {
-            Ok(Self::Buy) => Ok(OrderSide::Buy),
-            Ok(Self::Sell) => Ok(OrderSide::Sell),
-            _ => Err(GatewayError::Validation("order side unspecified".into())),
-        }
+fn order_side_from_proto(raw: i32) -> Result<OrderSide, GatewayError> {
+    match ProtoOrderSide::try_from(raw) {
+        Ok(ProtoOrderSide::Buy) => Ok(OrderSide::Buy),
+        Ok(ProtoOrderSide::Sell) => Ok(OrderSide::Sell),
+        _ => Err(GatewayError::Validation("order side unspecified".into())),
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
-#[repr(i32)]
-pub enum ProtoOrderType {
-    Unspecified = 0,
-    Market = 1,
-    Limit = 2,
-    Stop = 3,
-    StopLimit = 4,
-    TrailingStop = 5,
 }
 
 impl From<OrderType> for ProtoOrderType {
@@ -222,27 +159,15 @@ impl From<OrderType> for ProtoOrderType {
     }
 }
 
-impl ProtoOrderType {
-    pub fn to_domain(raw: i32) -> OrderType {
-        match Self::try_from(raw) {
-            Ok(Self::Market) => OrderType::Market,
-            Ok(Self::Limit) => OrderType::Limit,
-            Ok(Self::Stop) => OrderType::Stop,
-            Ok(Self::StopLimit) => OrderType::StopLimit,
-            Ok(Self::TrailingStop) => OrderType::TrailingStop,
-            _ => OrderType::Limit,
-        }
+fn order_type_from_proto(raw: i32) -> OrderType {
+    match ProtoOrderType::try_from(raw) {
+        Ok(ProtoOrderType::Market) => OrderType::Market,
+        Ok(ProtoOrderType::Limit) => OrderType::Limit,
+        Ok(ProtoOrderType::Stop) => OrderType::Stop,
+        Ok(ProtoOrderType::StopLimit) => OrderType::StopLimit,
+        Ok(ProtoOrderType::TrailingStop) => OrderType::TrailingStop,
+        _ => OrderType::Limit,
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
-#[repr(i32)]
-pub enum ProtoOrderClass {
-    Unspecified = 0,
-    Simple = 1,
-    Bracket = 2,
-    Oco = 3,
-    Oto = 4,
 }
 
 impl From<OrderClass> for ProtoOrderClass {
@@ -256,27 +181,13 @@ impl From<OrderClass> for ProtoOrderClass {
     }
 }
 
-impl ProtoOrderClass {
-    pub fn to_domain(raw: i32) -> OrderClass {
-        match Self::try_from(raw) {
-            Ok(Self::Bracket) => OrderClass::Bracket,
-            Ok(Self::Oco) => OrderClass::Oco,
-            Ok(Self::Oto) => OrderClass::Oto,
-            _ => OrderClass::Simple,
-        }
+fn order_class_from_proto(raw: i32) -> OrderClass {
+    match ProtoOrderClass::try_from(raw) {
+        Ok(ProtoOrderClass::Bracket) => OrderClass::Bracket,
+        Ok(ProtoOrderClass::Oco) => OrderClass::Oco,
+        Ok(ProtoOrderClass::Oto) => OrderClass::Oto,
+        _ => OrderClass::Simple,
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
-#[repr(i32)]
-pub enum ProtoTimeInForce {
-    Unspecified = 0,
-    Day = 1,
-    Gtc = 2,
-    Opg = 3,
-    Cls = 4,
-    Ioc = 5,
-    Fok = 6,
 }
 
 impl From<TimeInForce> for ProtoTimeInForce {
@@ -292,74 +203,47 @@ impl From<TimeInForce> for ProtoTimeInForce {
     }
 }
 
-impl ProtoTimeInForce {
-    pub fn to_domain(raw: i32) -> TimeInForce {
-        match Self::try_from(raw) {
-            Ok(Self::Gtc) => TimeInForce::Gtc,
-            Ok(Self::Opg) => TimeInForce::Opg,
-            Ok(Self::Cls) => TimeInForce::Cls,
-            Ok(Self::Ioc) => TimeInForce::Ioc,
-            Ok(Self::Fok) => TimeInForce::Fok,
-            _ => TimeInForce::Day,
-        }
-    }
-
-    pub fn to_opt_domain(raw: i32) -> Option<TimeInForce> {
-        match Self::try_from(raw) {
-            Ok(Self::Day) => Some(TimeInForce::Day),
-            Ok(Self::Gtc) => Some(TimeInForce::Gtc),
-            Ok(Self::Opg) => Some(TimeInForce::Opg),
-            Ok(Self::Cls) => Some(TimeInForce::Cls),
-            Ok(Self::Ioc) => Some(TimeInForce::Ioc),
-            Ok(Self::Fok) => Some(TimeInForce::Fok),
-            _ => None,
-        }
+fn time_in_force_from_proto(raw: i32) -> TimeInForce {
+    match ProtoTimeInForce::try_from(raw) {
+        Ok(ProtoTimeInForce::Gtc) => TimeInForce::Gtc,
+        Ok(ProtoTimeInForce::Opg) => TimeInForce::Opg,
+        Ok(ProtoTimeInForce::Cls) => TimeInForce::Cls,
+        Ok(ProtoTimeInForce::Ioc) => TimeInForce::Ioc,
+        Ok(ProtoTimeInForce::Fok) => TimeInForce::Fok,
+        _ => TimeInForce::Day,
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
-#[repr(i32)]
-pub enum ProtoPositionIntent {
-    Unspecified = 0,
-    BuyToOpen = 1,
-    BuyToClose = 2,
-    SellToOpen = 3,
-    SellToClose = 4,
-}
-
-impl ProtoPositionIntent {
-    pub fn from_opt(opt: Option<PositionIntent>) -> i32 {
-        match opt {
-            Some(PositionIntent::BuyToOpen) => Self::BuyToOpen as i32,
-            Some(PositionIntent::BuyToClose) => Self::BuyToClose as i32,
-            Some(PositionIntent::SellToOpen) => Self::SellToOpen as i32,
-            Some(PositionIntent::SellToClose) => Self::SellToClose as i32,
-            None => Self::Unspecified as i32,
-        }
-    }
-
-    pub fn to_opt(raw: i32) -> Option<PositionIntent> {
-        match Self::try_from(raw) {
-            Ok(Self::BuyToOpen) => Some(PositionIntent::BuyToOpen),
-            Ok(Self::BuyToClose) => Some(PositionIntent::BuyToClose),
-            Ok(Self::SellToOpen) => Some(PositionIntent::SellToOpen),
-            Ok(Self::SellToClose) => Some(PositionIntent::SellToClose),
-            _ => None,
-        }
+fn time_in_force_opt_from_proto(raw: i32) -> Option<TimeInForce> {
+    match ProtoTimeInForce::try_from(raw) {
+        Ok(ProtoTimeInForce::Day) => Some(TimeInForce::Day),
+        Ok(ProtoTimeInForce::Gtc) => Some(TimeInForce::Gtc),
+        Ok(ProtoTimeInForce::Opg) => Some(TimeInForce::Opg),
+        Ok(ProtoTimeInForce::Cls) => Some(TimeInForce::Cls),
+        Ok(ProtoTimeInForce::Ioc) => Some(TimeInForce::Ioc),
+        Ok(ProtoTimeInForce::Fok) => Some(TimeInForce::Fok),
+        _ => None,
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
-#[repr(i32)]
-pub enum ProtoOrderStatus {
-    Unspecified = 0,
-    New = 1,
-    Submitted = 2,
-    PartiallyFilled = 3,
-    Filled = 4,
-    Canceled = 5,
-    Expired = 6,
-    Rejected = 7,
+fn position_intent_to_proto(opt: Option<PositionIntent>) -> i32 {
+    match opt {
+        Some(PositionIntent::BuyToOpen) => ProtoPositionIntent::BuyToOpen as i32,
+        Some(PositionIntent::BuyToClose) => ProtoPositionIntent::BuyToClose as i32,
+        Some(PositionIntent::SellToOpen) => ProtoPositionIntent::SellToOpen as i32,
+        Some(PositionIntent::SellToClose) => ProtoPositionIntent::SellToClose as i32,
+        None => ProtoPositionIntent::Unspecified as i32,
+    }
+}
+
+fn position_intent_from_proto(raw: i32) -> Option<PositionIntent> {
+    match ProtoPositionIntent::try_from(raw) {
+        Ok(ProtoPositionIntent::BuyToOpen) => Some(PositionIntent::BuyToOpen),
+        Ok(ProtoPositionIntent::BuyToClose) => Some(PositionIntent::BuyToClose),
+        Ok(ProtoPositionIntent::SellToOpen) => Some(PositionIntent::SellToOpen),
+        Ok(ProtoPositionIntent::SellToClose) => Some(PositionIntent::SellToClose),
+        _ => None,
+    }
 }
 
 impl From<OrderStatus> for ProtoOrderStatus {
@@ -376,51 +260,17 @@ impl From<OrderStatus> for ProtoOrderStatus {
     }
 }
 
-impl ProtoOrderStatus {
-    pub fn to_domain(raw: i32) -> OrderStatus {
-        match Self::try_from(raw) {
-            Ok(Self::New) => OrderStatus::New,
-            Ok(Self::Submitted) => OrderStatus::Submitted,
-            Ok(Self::PartiallyFilled) => OrderStatus::PartiallyFilled,
-            Ok(Self::Filled) => OrderStatus::Filled,
-            Ok(Self::Canceled) => OrderStatus::Canceled,
-            Ok(Self::Expired) => OrderStatus::Expired,
-            Ok(Self::Rejected) => OrderStatus::Rejected,
-            _ => OrderStatus::Submitted,
-        }
+fn order_status_from_proto(raw: i32) -> OrderStatus {
+    match ProtoOrderStatus::try_from(raw) {
+        Ok(ProtoOrderStatus::New) => OrderStatus::New,
+        Ok(ProtoOrderStatus::Submitted) => OrderStatus::Submitted,
+        Ok(ProtoOrderStatus::PartiallyFilled) => OrderStatus::PartiallyFilled,
+        Ok(ProtoOrderStatus::Filled) => OrderStatus::Filled,
+        Ok(ProtoOrderStatus::Canceled) => OrderStatus::Canceled,
+        Ok(ProtoOrderStatus::Expired) => OrderStatus::Expired,
+        Ok(ProtoOrderStatus::Rejected) => OrderStatus::Rejected,
+        _ => OrderStatus::Submitted,
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, prost::Enumeration)]
-#[repr(i32)]
-pub enum ProtoPluginTransport {
-    Unspecified = 0,
-    Builtin = 1,
-    StdioProtobuf = 2,
-    HttpProtobuf = 3,
-    CloudflareWorker = 4,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoPluginCapabilities {
-    #[prost(bool, tag = "1")]
-    pub supports_paper: bool,
-    #[prost(bool, tag = "2")]
-    pub supports_live: bool,
-    #[prost(bool, tag = "3")]
-    pub supports_equities: bool,
-    #[prost(bool, tag = "4")]
-    pub supports_options: bool,
-    #[prost(bool, tag = "5")]
-    pub supports_fractional: bool,
-    #[prost(bool, tag = "6")]
-    pub supports_extended_hours: bool,
-    #[prost(bool, tag = "7")]
-    pub supports_bracket_orders: bool,
-    #[prost(bool, tag = "8")]
-    pub supports_oco_orders: bool,
-    #[prost(bool, tag = "9")]
-    pub supports_order_replace: bool,
 }
 
 impl From<PluginCapabilities> for ProtoPluginCapabilities {
@@ -455,64 +305,6 @@ impl From<ProtoPluginCapabilities> for PluginCapabilities {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoCredentialFieldSpec {
-    #[prost(string, tag = "1")]
-    pub name: String,
-    #[prost(string, tag = "2")]
-    pub label: String,
-    #[prost(bool, tag = "3")]
-    pub required: bool,
-    #[prost(bool, tag = "4")]
-    pub secret: bool,
-    #[prost(string, tag = "5")]
-    pub placeholder: String,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoPluginMetadata {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    #[prost(string, tag = "2")]
-    pub name: String,
-    #[prost(string, tag = "3")]
-    pub version: String,
-    #[prost(string, tag = "4")]
-    pub protocol_version: String,
-    #[prost(enumeration = "ProtoPluginTransport", tag = "5")]
-    pub transport: i32,
-    #[prost(enumeration = "ProtoExecutionEnvironment", tag = "6")]
-    pub environment: i32,
-    #[prost(string, tag = "7")]
-    pub description: String,
-    #[prost(message, optional, tag = "8")]
-    pub capabilities: Option<ProtoPluginCapabilities>,
-    #[prost(message, repeated, tag = "9")]
-    pub credential_fields: Vec<ProtoCredentialFieldSpec>,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoListPluginsResponse {
-    #[prost(string, tag = "1")]
-    pub default_plugin: String,
-    #[prost(message, repeated, tag = "2")]
-    pub plugins: Vec<ProtoPluginMetadata>,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoHealthStatus {
-    #[prost(bool, tag = "1")]
-    pub ok: bool,
-    #[prost(string, tag = "2")]
-    pub plugin_id: String,
-    #[prost(enumeration = "ProtoExecutionEnvironment", tag = "3")]
-    pub environment: i32,
-    #[prost(string, tag = "4")]
-    pub message: String,
-    #[prost(uint64, optional, tag = "5")]
-    pub latency_ms: Option<u64>,
-}
-
 impl From<HealthStatus> for ProtoHealthStatus {
     fn from(h: HealthStatus) -> Self {
         Self {
@@ -530,51 +322,11 @@ impl From<ProtoHealthStatus> for HealthStatus {
         Self {
             ok: h.ok,
             plugin_id: h.plugin_id,
-            environment: ProtoExecutionEnvironment::to_domain(h.environment),
+            environment: proto_execution_environment_to_domain(h.environment),
             message: h.message,
             latency_ms: h.latency_ms,
         }
     }
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoAccount {
-    #[prost(string, tag = "1")]
-    pub plugin_id: String,
-    #[prost(enumeration = "ProtoExecutionEnvironment", tag = "2")]
-    pub environment: i32,
-    #[prost(string, tag = "3")]
-    pub account_id: String,
-    #[prost(string, tag = "4")]
-    pub account_label: String,
-    #[prost(string, tag = "5")]
-    pub status: String,
-    #[prost(string, tag = "6")]
-    pub currency: String,
-    #[prost(message, optional, tag = "7")]
-    pub cash: Option<DecimalValue>,
-    #[prost(message, optional, tag = "8")]
-    pub buying_power: Option<DecimalValue>,
-    #[prost(message, optional, tag = "9")]
-    pub equity: Option<DecimalValue>,
-    #[prost(message, optional, tag = "10")]
-    pub non_marginable_buying_power: Option<DecimalValue>,
-    #[prost(message, optional, tag = "11")]
-    pub last_equity: Option<DecimalValue>,
-    #[prost(uint32, tag = "12")]
-    pub options_trading_level: u32,
-    #[prost(bool, tag = "13")]
-    pub shorting_enabled: bool,
-    #[prost(bool, tag = "14")]
-    pub trading_blocked: bool,
-    #[prost(bool, tag = "15")]
-    pub account_blocked: bool,
-    #[prost(bool, tag = "16")]
-    pub trade_suspended_by_user: bool,
-    #[prost(bool, tag = "17")]
-    pub pattern_day_trader: bool,
-    #[prost(uint32, tag = "18")]
-    pub daytrade_count: u32,
 }
 
 impl From<Account> for ProtoAccount {
@@ -608,7 +360,7 @@ impl TryFrom<ProtoAccount> for Account {
     fn try_from(a: ProtoAccount) -> Result<Self, Self::Error> {
         Ok(Self {
             plugin_id: a.plugin_id,
-            environment: ProtoExecutionEnvironment::to_domain(a.environment),
+            environment: proto_execution_environment_to_domain(a.environment),
             account_id: a.account_id,
             account_label: a.account_label,
             status: a.status,
@@ -629,33 +381,9 @@ impl TryFrom<ProtoAccount> for Account {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoPosition {
-    #[prost(string, tag = "1")]
-    pub symbol: String,
-    #[prost(string, tag = "2")]
-    pub broker_symbol: String,
-    #[prost(enumeration = "ProtoAssetClass", tag = "3")]
-    pub asset_class: i32,
-    #[prost(string, tag = "4")]
-    pub asset_class_other: String,
-    #[prost(message, optional, tag = "5")]
-    pub qty: Option<DecimalValue>,
-    #[prost(message, optional, tag = "6")]
-    pub avg_entry_price: Option<DecimalValue>,
-    #[prost(message, optional, tag = "7")]
-    pub current_price: Option<DecimalValue>,
-    #[prost(message, optional, tag = "8")]
-    pub market_value: Option<DecimalValue>,
-    #[prost(message, optional, tag = "9")]
-    pub unrealized_pl: Option<DecimalValue>,
-    #[prost(message, optional, tag = "10")]
-    pub cost_basis: Option<DecimalValue>,
-}
-
 impl From<Position> for ProtoPosition {
     fn from(p: Position) -> Self {
-        let (ac, other) = ProtoAssetClass::from_domain(&p.asset_class);
+        let (ac, other) = asset_class_to_proto(&p.asset_class);
         Self {
             symbol: p.symbol,
             broker_symbol: p.broker_symbol,
@@ -678,7 +406,7 @@ impl TryFrom<ProtoPosition> for Position {
         Ok(Self {
             symbol: p.symbol,
             broker_symbol: p.broker_symbol,
-            asset_class: ProtoAssetClass::to_domain(p.asset_class, p.asset_class_other),
+            asset_class: asset_class_from_proto(p.asset_class, p.asset_class_other),
             qty: req_proto_to_dec(p.qty)?,
             avg_entry_price: req_proto_to_dec(p.avg_entry_price)?,
             current_price: req_proto_to_dec(p.current_price)?,
@@ -689,83 +417,9 @@ impl TryFrom<ProtoPosition> for Position {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoListPositionsResponse {
-    #[prost(message, repeated, tag = "1")]
-    pub positions: Vec<ProtoPosition>,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoTakeProfitSpec {
-    #[prost(message, optional, tag = "1")]
-    pub limit_price: Option<DecimalValue>,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoStopLossSpec {
-    #[prost(message, optional, tag = "1")]
-    pub stop_price: Option<DecimalValue>,
-    #[prost(message, optional, tag = "2")]
-    pub limit_price: Option<DecimalValue>,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoOrder {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    #[prost(string, tag = "2")]
-    pub client_order_id: String,
-    #[prost(string, tag = "3")]
-    pub plugin_id: String,
-    #[prost(string, tag = "4")]
-    pub symbol: String,
-    #[prost(string, tag = "5")]
-    pub broker_symbol: String,
-    #[prost(enumeration = "ProtoAssetClass", tag = "6")]
-    pub asset_class: i32,
-    #[prost(string, tag = "7")]
-    pub asset_class_other: String,
-    #[prost(enumeration = "ProtoOrderSide", tag = "8")]
-    pub side: i32,
-    #[prost(enumeration = "ProtoOrderType", tag = "9")]
-    pub order_type: i32,
-    #[prost(enumeration = "ProtoOrderClass", tag = "10")]
-    pub order_class: i32,
-    #[prost(enumeration = "ProtoTimeInForce", tag = "11")]
-    pub time_in_force: i32,
-    #[prost(message, optional, tag = "12")]
-    pub qty: Option<DecimalValue>,
-    #[prost(message, optional, tag = "13")]
-    pub notional: Option<DecimalValue>,
-    #[prost(message, optional, tag = "14")]
-    pub filled_qty: Option<DecimalValue>,
-    #[prost(message, optional, tag = "15")]
-    pub filled_avg_price: Option<DecimalValue>,
-    #[prost(message, optional, tag = "16")]
-    pub limit_price: Option<DecimalValue>,
-    #[prost(message, optional, tag = "17")]
-    pub stop_price: Option<DecimalValue>,
-    #[prost(bool, tag = "18")]
-    pub extended_hours: bool,
-    #[prost(enumeration = "ProtoOrderStatus", tag = "19")]
-    pub status: i32,
-    #[prost(string, tag = "20")]
-    pub raw_status: String,
-    #[prost(enumeration = "ProtoPositionIntent", tag = "21")]
-    pub position_intent: i32,
-    #[prost(string, tag = "22")]
-    pub submitted_at_utc: String,
-    #[prost(string, tag = "23")]
-    pub filled_at_utc: String,
-    #[prost(string, tag = "24")]
-    pub parent_order_id: String,
-    #[prost(message, repeated, tag = "25")]
-    pub legs: Vec<ProtoOrder>,
-}
-
 impl From<Order> for ProtoOrder {
     fn from(o: Order) -> Self {
-        let (ac, other) = ProtoAssetClass::from_domain(&o.asset_class);
+        let (ac, other) = asset_class_to_proto(&o.asset_class);
         Self {
             id: o.id,
             client_order_id: o.client_order_id,
@@ -787,7 +441,7 @@ impl From<Order> for ProtoOrder {
             extended_hours: o.extended_hours,
             status: ProtoOrderStatus::from(o.status) as i32,
             raw_status: o.raw_status,
-            position_intent: ProtoPositionIntent::from_opt(o.position_intent),
+            position_intent: position_intent_to_proto(o.position_intent),
             submitted_at_utc: o.submitted_at_utc.unwrap_or_default(),
             filled_at_utc: o.filled_at_utc.unwrap_or_default(),
             parent_order_id: o.parent_order_id.unwrap_or_default(),
@@ -811,11 +465,11 @@ impl TryFrom<ProtoOrder> for Order {
             plugin_id: o.plugin_id,
             symbol: o.symbol,
             broker_symbol: o.broker_symbol,
-            asset_class: ProtoAssetClass::to_domain(o.asset_class, o.asset_class_other),
-            side: ProtoOrderSide::to_domain(o.side)?,
-            order_type: ProtoOrderType::to_domain(o.order_type),
-            order_class: ProtoOrderClass::to_domain(o.order_class),
-            time_in_force: ProtoTimeInForce::to_domain(o.time_in_force),
+            asset_class: asset_class_from_proto(o.asset_class, o.asset_class_other),
+            side: order_side_from_proto(o.side)?,
+            order_type: order_type_from_proto(o.order_type),
+            order_class: order_class_from_proto(o.order_class),
+            time_in_force: time_in_force_from_proto(o.time_in_force),
             qty: opt_proto_to_dec(o.qty)?,
             notional: opt_proto_to_dec(o.notional)?,
             filled_qty: req_proto_to_dec(o.filled_qty)?,
@@ -823,45 +477,15 @@ impl TryFrom<ProtoOrder> for Order {
             limit_price: opt_proto_to_dec(o.limit_price)?,
             stop_price: opt_proto_to_dec(o.stop_price)?,
             extended_hours: o.extended_hours,
-            status: ProtoOrderStatus::to_domain(o.status),
+            status: order_status_from_proto(o.status),
             raw_status: o.raw_status,
-            position_intent: ProtoPositionIntent::to_opt(o.position_intent),
+            position_intent: position_intent_from_proto(o.position_intent),
             submitted_at_utc: (!o.submitted_at_utc.is_empty()).then_some(o.submitted_at_utc),
             filled_at_utc: (!o.filled_at_utc.is_empty()).then_some(o.filled_at_utc),
             parent_order_id: (!o.parent_order_id.is_empty()).then_some(o.parent_order_id),
             legs,
         })
     }
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoListOrdersResponse {
-    #[prost(message, repeated, tag = "1")]
-    pub orders: Vec<ProtoOrder>,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoFill {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    #[prost(string, tag = "2")]
-    pub order_id: String,
-    #[prost(string, tag = "3")]
-    pub client_order_id: String,
-    #[prost(string, tag = "4")]
-    pub plugin_id: String,
-    #[prost(string, tag = "5")]
-    pub symbol: String,
-    #[prost(string, tag = "6")]
-    pub broker_symbol: String,
-    #[prost(enumeration = "ProtoOrderSide", tag = "7")]
-    pub side: i32,
-    #[prost(message, optional, tag = "8")]
-    pub qty: Option<DecimalValue>,
-    #[prost(message, optional, tag = "9")]
-    pub price: Option<DecimalValue>,
-    #[prost(string, tag = "10")]
-    pub executed_at_utc: String,
 }
 
 impl From<Fill> for ProtoFill {
@@ -892,7 +516,7 @@ impl TryFrom<ProtoFill> for Fill {
             plugin_id: f.plugin_id,
             symbol: f.symbol,
             broker_symbol: f.broker_symbol,
-            side: ProtoOrderSide::to_domain(f.side)?,
+            side: order_side_from_proto(f.side)?,
             qty: req_proto_to_dec(f.qty)?,
             price: req_proto_to_dec(f.price)?,
             executed_at_utc: f.executed_at_utc,
@@ -900,45 +524,9 @@ impl TryFrom<ProtoFill> for Fill {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoListFillsResponse {
-    #[prost(message, repeated, tag = "1")]
-    pub fills: Vec<ProtoFill>,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoAsset {
-    #[prost(string, tag = "1")]
-    pub symbol: String,
-    #[prost(string, tag = "2")]
-    pub broker_symbol: String,
-    #[prost(enumeration = "ProtoAssetClass", tag = "3")]
-    pub asset_class: i32,
-    #[prost(string, tag = "4")]
-    pub asset_class_other: String,
-    #[prost(string, tag = "5")]
-    pub name: String,
-    #[prost(string, tag = "6")]
-    pub exchange: String,
-    #[prost(string, tag = "7")]
-    pub status: String,
-    #[prost(bool, tag = "8")]
-    pub tradable: bool,
-    #[prost(bool, tag = "9")]
-    pub marginable: bool,
-    #[prost(bool, tag = "10")]
-    pub shortable: bool,
-    #[prost(bool, tag = "11")]
-    pub easy_to_borrow: bool,
-    #[prost(bool, tag = "12")]
-    pub fractionable: bool,
-    #[prost(bool, tag = "13")]
-    pub overnight_tradable: bool,
-}
-
 impl From<Asset> for ProtoAsset {
     fn from(a: Asset) -> Self {
-        let (ac, other) = ProtoAssetClass::from_domain(&a.asset_class);
+        let (ac, other) = asset_class_to_proto(&a.asset_class);
         Self {
             symbol: a.symbol,
             broker_symbol: a.broker_symbol,
@@ -962,7 +550,7 @@ impl From<ProtoAsset> for Asset {
         Self {
             symbol: a.symbol,
             broker_symbol: a.broker_symbol,
-            asset_class: ProtoAssetClass::to_domain(a.asset_class, a.asset_class_other),
+            asset_class: asset_class_from_proto(a.asset_class, a.asset_class_other),
             name: a.name,
             exchange: a.exchange,
             status: a.status,
@@ -976,42 +564,6 @@ impl From<ProtoAsset> for Asset {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoMarketClock {
-    #[prost(string, tag = "1")]
-    pub timestamp_utc: String,
-    #[prost(bool, tag = "2")]
-    pub is_open: bool,
-    #[prost(string, tag = "3")]
-    pub next_open_utc: String,
-    #[prost(string, tag = "4")]
-    pub next_close_utc: String,
-    #[prost(string, tag = "5")]
-    pub session_phase: String,
-    #[prost(bool, tag = "6")]
-    pub can_trade_equities: bool,
-    #[prost(bool, tag = "7")]
-    pub can_trade_options: bool,
-    #[prost(bool, tag = "8")]
-    pub is_extended_hours: bool,
-    #[prost(string, tag = "9")]
-    pub schedule_mode: String,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoQuote {
-    #[prost(string, tag = "1")]
-    pub symbol: String,
-    #[prost(message, optional, tag = "2")]
-    pub bid_price: Option<DecimalValue>,
-    #[prost(message, optional, tag = "3")]
-    pub ask_price: Option<DecimalValue>,
-    #[prost(message, optional, tag = "4")]
-    pub last_price: Option<DecimalValue>,
-    #[prost(string, tag = "5")]
-    pub timestamp_utc: String,
-}
-
 impl From<LiveQuote> for ProtoQuote {
     fn from(q: LiveQuote) -> Self {
         Self {
@@ -1022,12 +574,6 @@ impl From<LiveQuote> for ProtoQuote {
             timestamp_utc: q.timestamp_utc.unwrap_or_default(),
         }
     }
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoQuotesResponse {
-    #[prost(message, repeated, tag = "1")]
-    pub quotes: Vec<ProtoQuote>,
 }
 
 impl From<MarketClock> for ProtoMarketClock {
@@ -1062,63 +608,10 @@ impl From<ProtoMarketClock> for MarketClock {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoGetClockRequest {}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoGetClockResponse {
-    #[prost(message, optional, tag = "1")]
-    pub clock: Option<ProtoMarketClock>,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoSubmitOrderRequest {
-    #[prost(string, tag = "1")]
-    pub plugin_id: String,
-    #[prost(string, tag = "2")]
-    pub symbol: String,
-    #[prost(enumeration = "ProtoAssetClass", tag = "3")]
-    pub asset_class: i32,
-    #[prost(enumeration = "ProtoOrderSide", tag = "4")]
-    pub side: i32,
-    #[prost(enumeration = "ProtoOrderType", tag = "5")]
-    pub order_type: i32,
-    #[prost(enumeration = "ProtoOrderClass", tag = "6")]
-    pub order_class: i32,
-    #[prost(enumeration = "ProtoTimeInForce", tag = "7")]
-    pub time_in_force: i32,
-    #[prost(message, optional, tag = "8")]
-    pub qty: Option<DecimalValue>,
-    #[prost(message, optional, tag = "9")]
-    pub notional: Option<DecimalValue>,
-    #[prost(message, optional, tag = "10")]
-    pub limit_price: Option<DecimalValue>,
-    #[prost(message, optional, tag = "11")]
-    pub stop_price: Option<DecimalValue>,
-    #[prost(message, optional, tag = "12")]
-    pub trail_percent: Option<DecimalValue>,
-    #[prost(message, optional, tag = "13")]
-    pub trail_price: Option<DecimalValue>,
-    #[prost(bool, tag = "14")]
-    pub extended_hours: bool,
-    #[prost(string, tag = "15")]
-    pub client_order_id: String,
-    #[prost(enumeration = "ProtoPositionIntent", tag = "16")]
-    pub position_intent: i32,
-    #[prost(message, optional, tag = "17")]
-    pub take_profit: Option<ProtoTakeProfitSpec>,
-    #[prost(message, optional, tag = "18")]
-    pub stop_loss: Option<ProtoStopLossSpec>,
-    #[prost(message, optional, tag = "19")]
-    pub reference_price: Option<DecimalValue>,
-    #[prost(map = "string, string", tag = "20")]
-    pub extra: HashMap<String, String>,
-}
-
 impl From<&OrderRequest> for ProtoSubmitOrderRequest {
     fn from(r: &OrderRequest) -> Self {
         let ac = match &r.asset_class {
-            Some(a) => ProtoAssetClass::from_domain(a).0,
+            Some(a) => asset_class_to_proto(a).0,
             None => ProtoAssetClass::Unspecified as i32,
         };
         Self {
@@ -1137,7 +630,7 @@ impl From<&OrderRequest> for ProtoSubmitOrderRequest {
             trail_price: opt_dec_to_proto(r.trail_price),
             extended_hours: r.extended_hours,
             client_order_id: r.client_order_id.clone(),
-            position_intent: ProtoPositionIntent::from_opt(r.position_intent),
+            position_intent: position_intent_to_proto(r.position_intent),
             take_profit: r.take_profit.as_ref().map(|tp| ProtoTakeProfitSpec {
                 limit_price: Some(tp.limit_price.into()),
             }),
@@ -1146,7 +639,11 @@ impl From<&OrderRequest> for ProtoSubmitOrderRequest {
                 limit_price: opt_dec_to_proto(sl.limit_price),
             }),
             reference_price: opt_dec_to_proto(r.reference_price),
-            extra: r.extra.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            extra: r
+                .extra
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
         }
     }
 }
@@ -1171,11 +668,11 @@ impl TryFrom<ProtoSubmitOrderRequest> for OrderRequest {
         Ok(Self {
             plugin_id: (!r.plugin_id.is_empty()).then_some(r.plugin_id),
             symbol: r.symbol,
-            asset_class: ProtoAssetClass::to_opt_domain(r.asset_class),
-            side: ProtoOrderSide::to_domain(r.side)?,
-            order_type: ProtoOrderType::to_domain(r.order_type),
-            order_class: ProtoOrderClass::to_domain(r.order_class),
-            time_in_force: ProtoTimeInForce::to_domain(r.time_in_force),
+            asset_class: asset_class_opt_from_proto(r.asset_class),
+            side: order_side_from_proto(r.side)?,
+            order_type: order_type_from_proto(r.order_type),
+            order_class: order_class_from_proto(r.order_class),
+            time_in_force: time_in_force_from_proto(r.time_in_force),
             qty: opt_proto_to_dec(r.qty)?,
             notional: opt_proto_to_dec(r.notional)?,
             limit_price: opt_proto_to_dec(r.limit_price)?,
@@ -1184,7 +681,7 @@ impl TryFrom<ProtoSubmitOrderRequest> for OrderRequest {
             trail_price: opt_proto_to_dec(r.trail_price)?,
             extended_hours: r.extended_hours,
             client_order_id: r.client_order_id,
-            position_intent: ProtoPositionIntent::to_opt(r.position_intent),
+            position_intent: position_intent_from_proto(r.position_intent),
             take_profit,
             stop_loss,
             reference_price: opt_proto_to_dec(r.reference_price)?,
@@ -1193,71 +690,44 @@ impl TryFrom<ProtoSubmitOrderRequest> for OrderRequest {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoReplaceOrderRequest {
-    #[prost(string, tag = "1")]
-    pub order_id: String,
-    #[prost(string, tag = "2")]
-    pub plugin_id: String,
-    #[prost(message, optional, tag = "3")]
-    pub qty: Option<DecimalValue>,
-    #[prost(enumeration = "ProtoTimeInForce", tag = "4")]
-    pub time_in_force: i32,
-    #[prost(message, optional, tag = "5")]
-    pub limit_price: Option<DecimalValue>,
-    #[prost(message, optional, tag = "6")]
-    pub stop_price: Option<DecimalValue>,
-    #[prost(message, optional, tag = "7")]
-    pub trail: Option<DecimalValue>,
-    #[prost(string, tag = "8")]
-    pub client_order_id: String,
-    #[prost(message, optional, tag = "9")]
-    pub stop_limit_price: Option<DecimalValue>,
-}
-
-impl ProtoReplaceOrderRequest {
-    pub fn from_domain(order_id: &str, r: &ReplaceOrderRequest) -> Self {
-        Self {
-            order_id: order_id.to_string(),
-            plugin_id: r.plugin_id.clone().unwrap_or_default(),
-            qty: opt_dec_to_proto(r.qty),
-            time_in_force: r
-                .time_in_force
-                .map(|t| ProtoTimeInForce::from(t) as i32)
-                .unwrap_or(0),
-            limit_price: opt_dec_to_proto(r.limit_price),
-            stop_price: opt_dec_to_proto(r.stop_price),
-            trail: opt_dec_to_proto(r.trail),
-            client_order_id: r.client_order_id.clone().unwrap_or_default(),
-            stop_limit_price: opt_dec_to_proto(r.stop_limit_price),
-        }
-    }
-
-    pub fn into_domain(self) -> Result<(String, ReplaceOrderRequest), GatewayError> {
-        Ok((
-            self.order_id,
-            ReplaceOrderRequest {
-                plugin_id: (!self.plugin_id.is_empty()).then_some(self.plugin_id),
-                qty: opt_proto_to_dec(self.qty)?,
-                time_in_force: ProtoTimeInForce::to_opt_domain(self.time_in_force),
-                limit_price: opt_proto_to_dec(self.limit_price)?,
-                stop_price: opt_proto_to_dec(self.stop_price)?,
-                stop_limit_price: opt_proto_to_dec(self.stop_limit_price)?,
-                trail: opt_proto_to_dec(self.trail)?,
-                client_order_id: (!self.client_order_id.is_empty()).then_some(self.client_order_id),
-            },
-        ))
+/// Convert a domain order ID and [`ReplaceOrderRequest`] into [`ProtoReplaceOrderRequest`].
+pub fn proto_replace_order_request_from_domain(
+    order_id: &str,
+    r: &ReplaceOrderRequest,
+) -> ProtoReplaceOrderRequest {
+    ProtoReplaceOrderRequest {
+        order_id: order_id.to_string(),
+        plugin_id: r.plugin_id.clone().unwrap_or_default(),
+        qty: opt_dec_to_proto(r.qty),
+        time_in_force: r
+            .time_in_force
+            .map(|t| ProtoTimeInForce::from(t) as i32)
+            .unwrap_or(0),
+        limit_price: opt_dec_to_proto(r.limit_price),
+        stop_price: opt_dec_to_proto(r.stop_price),
+        trail: opt_dec_to_proto(r.trail),
+        client_order_id: r.client_order_id.clone().unwrap_or_default(),
+        stop_limit_price: opt_dec_to_proto(r.stop_limit_price),
     }
 }
 
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoListOrdersRequest {
-    #[prost(string, tag = "1")]
-    pub status: String,
-    #[prost(uint32, tag = "2")]
-    pub limit: u32,
-    #[prost(string, repeated, tag = "3")]
-    pub symbols: Vec<String>,
+/// Convert a wire [`ProtoReplaceOrderRequest`] into `(order_id, ReplaceOrderRequest)`.
+pub fn proto_replace_order_request_into_domain(
+    p: ProtoReplaceOrderRequest,
+) -> Result<(String, ReplaceOrderRequest), GatewayError> {
+    Ok((
+        p.order_id,
+        ReplaceOrderRequest {
+            plugin_id: (!p.plugin_id.is_empty()).then_some(p.plugin_id),
+            qty: opt_proto_to_dec(p.qty)?,
+            time_in_force: time_in_force_opt_from_proto(p.time_in_force),
+            limit_price: opt_proto_to_dec(p.limit_price)?,
+            stop_price: opt_proto_to_dec(p.stop_price)?,
+            stop_limit_price: opt_proto_to_dec(p.stop_limit_price)?,
+            trail: opt_proto_to_dec(p.trail)?,
+            client_order_id: (!p.client_order_id.is_empty()).then_some(p.client_order_id),
+        },
+    ))
 }
 
 impl From<&OrderFilter> for ProtoListOrdersRequest {
@@ -1280,14 +750,6 @@ impl From<ProtoListOrdersRequest> for OrderFilter {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoListFillsRequest {
-    #[prost(string, tag = "1")]
-    pub symbol: String,
-    #[prost(uint32, tag = "2")]
-    pub limit: u32,
-}
-
 impl From<&FillFilter> for ProtoListFillsRequest {
     fn from(f: &FillFilter) -> Self {
         Self {
@@ -1306,62 +768,6 @@ impl From<ProtoListFillsRequest> for FillFilter {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoGetAssetRequest {
-    #[prost(string, tag = "1")]
-    pub symbol: String,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoCancelOrderRequest {
-    #[prost(string, tag = "1")]
-    pub order_id: String,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoCancelOrderResponse {
-    #[prost(bool, tag = "1")]
-    pub canceled: bool,
-    #[prost(string, tag = "2")]
-    pub order_id: String,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoGetOrderByClientIdRequest {
-    #[prost(string, tag = "1")]
-    pub client_order_id: String,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoGetOrderByClientIdResponse {
-    #[prost(bool, tag = "1")]
-    pub found: bool,
-    #[prost(message, optional, tag = "2")]
-    pub order: Option<ProtoOrder>,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoKillSwitchRequest {
-    #[prost(bool, tag = "1")]
-    pub enabled: bool,
-    #[prost(string, tag = "2")]
-    pub reason: String,
-    #[prost(bool, tag = "3")]
-    pub allow_risk_reducing_closes: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoKillSwitchState {
-    #[prost(bool, tag = "1")]
-    pub enabled: bool,
-    #[prost(string, tag = "2")]
-    pub reason: String,
-    #[prost(bool, tag = "3")]
-    pub allow_risk_reducing_closes: bool,
-    #[prost(string, tag = "4")]
-    pub updated_at_utc: String,
-}
-
 impl From<KillSwitchState> for ProtoKillSwitchState {
     fn from(k: KillSwitchState) -> Self {
         Self {
@@ -1371,28 +777,6 @@ impl From<KillSwitchState> for ProtoKillSwitchState {
             updated_at_utc: k.updated_at_utc,
         }
     }
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoCredentialStatus {
-    #[prost(string, tag = "1")]
-    pub profile_id: String,
-    #[prost(string, tag = "2")]
-    pub plugin_id: String,
-    #[prost(enumeration = "ProtoExecutionEnvironment", tag = "3")]
-    pub environment: i32,
-    #[prost(bool, tag = "4")]
-    pub configured: bool,
-    #[prost(string, repeated, tag = "5")]
-    pub field_names: Vec<String>,
-    #[prost(string, tag = "6")]
-    pub updated_at_utc: String,
-    #[prost(uint64, tag = "7")]
-    pub revision: u64,
-    #[prost(bool, tag = "8")]
-    pub write_only: bool,
-    #[prost(bool, tag = "9")]
-    pub revealable: bool,
 }
 
 impl From<CredentialStatus> for ProtoCredentialStatus {
@@ -1409,202 +793,6 @@ impl From<CredentialStatus> for ProtoCredentialStatus {
             revealable: s.revealable,
         }
     }
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoListCredentialsStatusResponse {
-    #[prost(bool, tag = "1")]
-    pub write_only: bool,
-    #[prost(bool, tag = "2")]
-    pub revealable: bool,
-    #[prost(message, repeated, tag = "3")]
-    pub profiles: Vec<ProtoCredentialStatus>,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoEmpty {}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoGatewayRpcError {
-    #[prost(string, tag = "1")]
-    pub error_code: String,
-    #[prost(uint32, tag = "2")]
-    pub http_status: u32,
-    #[prost(string, tag = "3")]
-    pub message: String,
-}
-
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, PartialEq, Eq, prost::Oneof)]
-pub enum PluginRpcRequestPayload {
-    #[prost(message, tag = "10")]
-    Metadata(ProtoEmpty),
-    #[prost(message, tag = "11")]
-    Health(ProtoEmpty),
-    #[prost(message, tag = "12")]
-    GetAccount(ProtoEmpty),
-    #[prost(message, tag = "13")]
-    ListPositions(ProtoEmpty),
-    #[prost(message, tag = "14")]
-    ListOrders(ProtoListOrdersRequest),
-    #[prost(message, tag = "15")]
-    ListFills(ProtoListFillsRequest),
-    #[prost(message, tag = "16")]
-    GetAsset(ProtoGetAssetRequest),
-    #[prost(message, tag = "17")]
-    SubmitOrder(ProtoSubmitOrderRequest),
-    #[prost(message, tag = "18")]
-    CancelOrder(ProtoCancelOrderRequest),
-    #[prost(message, tag = "19")]
-    ReplaceOrder(ProtoReplaceOrderRequest),
-    #[prost(message, tag = "20")]
-    GetOrderByClientId(ProtoGetOrderByClientIdRequest),
-    #[prost(message, tag = "21")]
-    SetKillSwitch(ProtoKillSwitchRequest),
-    #[prost(message, tag = "22")]
-    GetCredentialsStatus(ProtoEmpty),
-    #[prost(message, tag = "23")]
-    GetClock(ProtoGetClockRequest),
-}
-
-/// Unified binary Protobuf RPC request envelope for HTTP `POST /rpc`, stdio plugins, and Cloudflare Workers.
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct PluginRpcRequest {
-    #[prost(string, tag = "1")]
-    pub protocol_version: String,
-    #[prost(uint64, tag = "2")]
-    pub request_id: u64,
-    #[prost(string, tag = "3")]
-    pub plugin_id: String,
-    #[prost(
-        oneof = "PluginRpcRequestPayload",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23"
-    )]
-    pub payload: Option<PluginRpcRequestPayload>,
-}
-
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, PartialEq, Eq, prost::Oneof)]
-pub enum PluginRpcResponsePayload {
-    #[prost(message, tag = "9")]
-    Error(ProtoGatewayRpcError),
-    #[prost(message, tag = "10")]
-    Metadata(ProtoPluginMetadata),
-    #[prost(message, tag = "11")]
-    Health(ProtoHealthStatus),
-    #[prost(message, tag = "12")]
-    Account(ProtoAccount),
-    #[prost(message, tag = "13")]
-    Positions(ProtoListPositionsResponse),
-    #[prost(message, tag = "14")]
-    Orders(ProtoListOrdersResponse),
-    #[prost(message, tag = "15")]
-    Fills(ProtoListFillsResponse),
-    #[prost(message, tag = "16")]
-    Asset(ProtoAsset),
-    #[prost(message, tag = "17")]
-    Order(ProtoOrder),
-    #[prost(message, tag = "18")]
-    CancelOrder(ProtoCancelOrderResponse),
-    #[prost(message, tag = "20")]
-    OrderByClientId(ProtoGetOrderByClientIdResponse),
-    #[prost(message, tag = "21")]
-    KillSwitch(ProtoKillSwitchState),
-    #[prost(message, tag = "22")]
-    CredentialsStatus(ProtoListCredentialsStatusResponse),
-    #[prost(message, tag = "23")]
-    Clock(ProtoGetClockResponse),
-}
-
-/// Unified binary Protobuf RPC response envelope.
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct PluginRpcResponse {
-    #[prost(string, tag = "1")]
-    pub protocol_version: String,
-    #[prost(uint64, tag = "2")]
-    pub request_id: u64,
-    #[prost(
-        oneof = "PluginRpcResponsePayload",
-        tags = "9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23"
-    )]
-    pub payload: Option<PluginRpcResponsePayload>,
-}
-
-/// Async fill & audit event streamed over Cloudflare Queues (ZERO credentials!).
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct FillAuditEvent {
-    #[prost(string, tag = "1")]
-    pub event_id: String,
-    #[prost(string, tag = "2")]
-    pub event_kind: String,
-    #[prost(string, tag = "3")]
-    pub plugin_id: String,
-    #[prost(enumeration = "ProtoExecutionEnvironment", tag = "4")]
-    pub environment: i32,
-    #[prost(string, tag = "5")]
-    pub account_scope: String,
-    #[prost(string, tag = "6")]
-    pub client_order_id: String,
-    #[prost(string, tag = "7")]
-    pub broker_order_id: String,
-    #[prost(string, tag = "8")]
-    pub symbol: String,
-    #[prost(string, tag = "9")]
-    pub broker_symbol: String,
-    #[prost(enumeration = "ProtoOrderSide", tag = "10")]
-    pub side: i32,
-    #[prost(message, optional, tag = "11")]
-    pub qty: Option<DecimalValue>,
-    #[prost(message, optional, tag = "12")]
-    pub price: Option<DecimalValue>,
-    #[prost(string, tag = "13")]
-    pub status: String,
-    #[prost(string, tag = "14")]
-    pub detail: String,
-    #[prost(message, optional, tag = "15")]
-    pub occurred_at_utc: Option<UtcTimestamp>,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoUserTradingPreferences {
-    #[prost(string, repeated, tag = "1")]
-    pub allowed_symbols: Vec<String>,
-    #[prost(string, repeated, tag = "2")]
-    pub blocked_symbols: Vec<String>,
-    #[prost(bool, tag = "3")]
-    pub allow_equities: bool,
-    #[prost(bool, tag = "4")]
-    pub allow_options: bool,
-    #[prost(bool, tag = "5")]
-    pub allow_short_equity: bool,
-    #[prost(bool, tag = "6")]
-    pub allow_extended_hours: bool,
-    #[prost(bool, tag = "7")]
-    pub allow_fractional_shares: bool,
-    #[prost(bool, tag = "8")]
-    pub allow_naked_short_calls: bool,
-    #[prost(message, optional, tag = "9")]
-    pub max_order_notional: Option<DecimalValue>,
-    #[prost(message, optional, tag = "10")]
-    pub max_single_position_pct: Option<DecimalValue>,
-    #[prost(message, optional, tag = "11")]
-    pub max_daily_loss: Option<DecimalValue>,
-    #[prost(message, optional, tag = "12")]
-    pub max_drawdown_pct: Option<DecimalValue>,
-    #[prost(uint32, tag = "13")]
-    pub max_orders_per_day: u32,
-    #[prost(bool, tag = "14")]
-    pub require_approval: bool,
-    #[prost(message, optional, tag = "15")]
-    pub approval_threshold_usd: Option<DecimalValue>,
-    #[prost(string, tag = "16")]
-    pub updated_at_utc: String,
-    #[prost(bool, optional, tag = "17")]
-    pub require_bracket_on_entry: Option<bool>,
-    #[prost(string, optional, tag = "18")]
-    pub wash_sale_policy: Option<String>,
-    #[prost(message, optional, tag = "19")]
-    pub target_invested_cap_usd: Option<DecimalValue>,
 }
 
 impl From<&UserTradingPreferences> for ProtoUserTradingPreferences {
@@ -1639,7 +827,9 @@ impl TryFrom<ProtoUserTradingPreferences> for UserTradingPreferences {
     fn try_from(p: ProtoUserTradingPreferences) -> Result<Self, Self::Error> {
         let defaults = UserTradingPreferences::default();
         let wash_sale_policy = match p.wash_sale_policy {
-            Some(ref raw) if !raw.trim().is_empty() => crate::wash_sale::WashSalePolicy::parse_str(raw)?,
+            Some(ref raw) if !raw.trim().is_empty() => {
+                crate::wash_sale::WashSalePolicy::parse_str(raw)?
+            }
             _ => defaults.wash_sale_policy,
         };
         Ok(Self {
@@ -1680,30 +870,6 @@ impl TryFrom<ProtoUserTradingPreferences> for UserTradingPreferences {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoTradeAlert {
-    #[prost(string, tag = "1")]
-    pub alert_id: String,
-    #[prost(string, tag = "2")]
-    pub kind: String,
-    #[prost(string, tag = "3")]
-    pub plugin_id: String,
-    #[prost(enumeration = "ProtoExecutionEnvironment", tag = "4")]
-    pub environment: i32,
-    #[prost(string, tag = "5")]
-    pub symbol: String,
-    #[prost(string, tag = "6")]
-    pub client_order_id: String,
-    #[prost(string, tag = "7")]
-    pub broker_order_id: String,
-    #[prost(message, optional, tag = "8")]
-    pub notional: Option<DecimalValue>,
-    #[prost(string, tag = "9")]
-    pub detail: String,
-    #[prost(string, tag = "10")]
-    pub occurred_at_utc: String,
-}
-
 impl From<&TradeAlert> for ProtoTradeAlert {
     fn from(a: &TradeAlert) -> Self {
         Self {
@@ -1738,7 +904,7 @@ impl TryFrom<ProtoTradeAlert> for TradeAlert {
             alert_id: a.alert_id,
             kind,
             plugin_id: a.plugin_id,
-            environment: ProtoExecutionEnvironment::to_domain(a.environment),
+            environment: proto_execution_environment_to_domain(a.environment),
             symbol: (!a.symbol.is_empty()).then_some(a.symbol),
             client_order_id: (!a.client_order_id.is_empty()).then_some(a.client_order_id),
             broker_order_id: (!a.broker_order_id.is_empty()).then_some(a.broker_order_id),
@@ -1747,40 +913,6 @@ impl TryFrom<ProtoTradeAlert> for TradeAlert {
             occurred_at_utc: a.occurred_at_utc,
         })
     }
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoListTradeAlertsResponse {
-    #[prost(message, repeated, tag = "1")]
-    pub alerts: Vec<ProtoTradeAlert>,
-}
-
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoPendingApprovalOrder {
-    #[prost(string, tag = "1")]
-    pub approval_id: String,
-    #[prost(string, tag = "2")]
-    pub plugin_id: String,
-    #[prost(enumeration = "ProtoExecutionEnvironment", tag = "3")]
-    pub environment: i32,
-    #[prost(string, tag = "4")]
-    pub canonical_symbol: String,
-    #[prost(message, optional, tag = "5")]
-    pub estimated_notional: Option<DecimalValue>,
-    #[prost(string, tag = "6")]
-    pub reason: String,
-    #[prost(string, tag = "7")]
-    pub status: String,
-    #[prost(string, tag = "8")]
-    pub created_at_utc: String,
-    #[prost(string, tag = "9")]
-    pub resolved_at_utc: String,
-    #[prost(string, tag = "10")]
-    pub resolution_note: String,
-    #[prost(string, tag = "11")]
-    pub broker_order_id: String,
-    #[prost(message, optional, tag = "12")]
-    pub request: Option<ProtoSubmitOrderRequest>,
 }
 
 impl From<&PendingApprovalOrder> for ProtoPendingApprovalOrder {
@@ -1807,20 +939,10 @@ impl From<&PendingApprovalOrder> for ProtoPendingApprovalOrder {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, prost::Message)]
-pub struct ProtoListApprovalsResponse {
-    #[prost(message, repeated, tag = "1")]
-    pub approvals: Vec<ProtoPendingApprovalOrder>,
-}
-
-/// Encode any `prost::Message` to a compact binary Protobuf byte vector.
-pub fn encode_proto<M: Message>(msg: &M) -> Vec<u8> {
-    msg.encode_to_vec()
-}
-
-/// Decode any `prost::Message` from binary Protobuf bytes.
+/// Decode any `prost::Message` from binary Protobuf bytes, mapping errors to [`GatewayError::Parse`].
 pub fn decode_proto<M: Message + Default>(bytes: &[u8]) -> Result<M, GatewayError> {
-    M::decode(bytes).map_err(|e| GatewayError::Parse(format!("protobuf decode failed: {e}")))
+    quantvibe_trade_gateway_proto::decode_proto(bytes)
+        .map_err(|e| GatewayError::Parse(format!("protobuf decode failed: {e}")))
 }
 
 #[cfg(test)]
@@ -1831,13 +953,21 @@ mod tests {
     fn decimal_value_proto_roundtrip_zero_float_drift() {
         for raw in ["0", "450.125", "-1234567.000000001", "999999999.999999999"] {
             let dec = FixedDecimal::from_str_exact(raw).unwrap();
-            let proto = DecimalValue::from_fixed(dec).unwrap();
+            let proto = decimal_from_fixed(dec).unwrap();
             let bytes = encode_proto(&proto);
             let decoded: DecimalValue = decode_proto(&bytes).unwrap();
             let back = FixedDecimal::try_from(decoded).unwrap();
             assert_eq!(back, dec);
             assert_eq!(back.to_string(), raw);
         }
+
+        // Regression test: i32::MIN nanos must return Err rather than panicking in debug builds.
+        let min_nanos = DecimalValue {
+            units: 0,
+            nanos: i32::MIN,
+        };
+        assert!(decimal_to_fixed(min_nanos).is_err());
+        assert!(FixedDecimal::try_from(min_nanos).is_err());
     }
 
     #[test]

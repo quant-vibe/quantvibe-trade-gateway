@@ -9,15 +9,14 @@ description = "WASM-ready versioned BrokerPlugin trait, two-layer validation pip
 
 [features]
 default = ["native"]
-native = ["gateway-core/native", "dep:reqwest", "dep:tokio"]
+native = ["gateway-core/native", "proto-plugin-transport/http", "dep:tokio"]
 
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
 gateway-core = { path = "../gateway-core", default-features = false }
 prost.workspace = true
-reqwest = { workspace = true, optional = true }
+proto-plugin-transport.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, optional = true }
-url.workspace = true

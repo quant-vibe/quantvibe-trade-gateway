@@ -1151,7 +1151,8 @@ async fn protobuf_rpc_endpoint(
             }
         }
         Some(PluginRpcRequestPayload::ReplaceOrder(proto_rep)) => {
-            let (order_id, rep_req) = match proto_rep.into_domain() {
+            let (order_id, rep_req) =
+                match gateway_core::proto::proto_replace_order_request_into_domain(proto_rep) {
                 Ok(v) => v,
                 Err(e) => return proto_rpc_error_response(&state, req_id, e),
             };
@@ -1815,7 +1816,9 @@ async fn replace_order(
     body: Bytes,
 ) -> Response {
     let req: ReplaceOrderRequest = if is_protobuf_request(&headers) {
-        match decode_proto::<ProtoReplaceOrderRequest>(&body).and_then(|p| p.into_domain()) {
+        match decode_proto::<ProtoReplaceOrderRequest>(&body)
+            .and_then(gateway_core::proto::proto_replace_order_request_into_domain)
+        {
             Ok((_, r)) => r,
             Err(e) => return error_response(&state, &headers, e),
         }

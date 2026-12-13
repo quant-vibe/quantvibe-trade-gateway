@@ -28,9 +28,9 @@ const NANOS_PER_MICRO: i128 = NANOS_PER_UNIT / MICROS_PER_UNIT;
 static DEFAULT_ENGINE: OnceLock<Result<TradingPolicyEngine, String>> = OnceLock::new();
 
 fn default_engine() -> Result<&'static TradingPolicyEngine, GatewayError> {
-    match DEFAULT_ENGINE.get_or_init(|| {
-        TradingPolicyEngine::new(DEFAULT_CUSTOM_PERMIT).map_err(|e| e.to_string())
-    }) {
+    match DEFAULT_ENGINE
+        .get_or_init(|| TradingPolicyEngine::new(DEFAULT_CUSTOM_PERMIT).map_err(|e| e.to_string()))
+    {
         Ok(engine) => Ok(engine),
         Err(msg) => Err(GatewayError::PolicyRejected(format!(
             "omni-policy trading engine failed to initialize (fail-closed): {msg}"
@@ -148,7 +148,8 @@ pub fn evaluate_cedar_pre_trade_with_engine(
         || ctx.account.environment.is_paper();
     let live_enabled = ctx.live_locks.is_live_unlocked()
         && !paper_only
-        && (!ctx.kill_switch.enabled || (ctx.kill_switch.allow_risk_reducing_closes && risk_reducing));
+        && (!ctx.kill_switch.enabled
+            || (ctx.kill_switch.allow_risk_reducing_closes && risk_reducing));
 
     // When kill switch blocks a paper order (non-risk-reducing), mirror fail-closed denial directly.
     if ctx.kill_switch.enabled && !(ctx.kill_switch.allow_risk_reducing_closes && risk_reducing) {
@@ -188,7 +189,12 @@ pub fn evaluate_cedar_pre_trade_with_engine(
     let mut account = match TradingAccount::new(account_id, "gateway") {
         Ok(a) => a
             .with_live_mode(is_live, live_enabled, paper_only)
-            .with_risk_caps(max_notional_cents, i64::MAX, i64::MAX, approval_threshold_cents),
+            .with_risk_caps(
+                max_notional_cents,
+                i64::MAX,
+                i64::MAX,
+                approval_threshold_cents,
+            ),
         Err(e) => return CedarGuardOutcome::fail_closed(format!("omni-policy account error: {e}")),
     };
     if !ctx.config.blocked_symbols.is_empty() {
@@ -210,7 +216,9 @@ pub fn evaluate_cedar_pre_trade_with_engine(
         Ok(s) => s
             .with_caps(max_notional_cents, i64::MAX)
             .with_live_mode(paper_only, live_enabled),
-        Err(e) => return CedarGuardOutcome::fail_closed(format!("omni-policy strategy error: {e}")),
+        Err(e) => {
+            return CedarGuardOutcome::fail_closed(format!("omni-policy strategy error: {e}"))
+        }
     };
     let broker = match TradingBroker::new(broker_id, account_id) {
         Ok(b) => b.with_live_mode(is_live, live_enabled),
@@ -308,8 +316,8 @@ pub fn authorize_cedar_cancel_order(
     let agent = TradingAgent::new("gateway-caller", "gateway", caller_account_id)
         .map_err(|e| GatewayError::PolicyRejected(e.to_string()))?
         .with_live_allowed(live_enabled);
-    let symbol = TradingSymbol::new("CANCEL")
-        .map_err(|e| GatewayError::PolicyRejected(e.to_string()))?;
+    let symbol =
+        TradingSymbol::new("CANCEL").map_err(|e| GatewayError::PolicyRejected(e.to_string()))?;
     let order = TradingOrder::new(
         order_id,
         order_account_id,
@@ -344,11 +352,7 @@ fn non_empty_or<'a>(raw: &'a str, fallback: &'a str) -> &'a str {
     }
 }
 
-fn expand_symbol_list(
-    list: &[String],
-    order_canon: &str,
-    asset_class: &AssetClass,
-) -> Vec<String> {
+fn expand_symbol_list(list: &[String], order_canon: &str, asset_class: &AssetClass) -> Vec<String> {
     let mut out = Vec::with_capacity(list.len() + 1);
     let mut matched_option_root = false;
     for raw in list {
