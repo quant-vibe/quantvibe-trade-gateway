@@ -16,7 +16,7 @@ native = [
 ]
 
 [dependencies]
-alpaca-markets = { git = "https://github.com/quant-vibe/alpaca.git", tag = "v0.2.0", default-features = false }
+alpaca-markets = { git = "https://github.com/quant-vibe/alpaca.git", rev = "e17ecdb7ba2f96bf9b93b5e07e0502287c59b050", default-features = false }
 async-trait.workspace = true
 chrono.workspace = true
 gateway-core = { path = "../gateway-core", default-features = false }

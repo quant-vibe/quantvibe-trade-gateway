@@ -140,6 +140,7 @@ async fn spawn_strict_live_alpaca_mock() -> (String, Arc<Mutex<StrictLiveAlpacaM
                             "symbol": sym,
                             "asset_class": "us_equity",
                             "side": body["side"],
+                            "order_type": body["type"],
                             "type": body["type"],
                             "time_in_force": body["time_in_force"],
                             "qty": body["qty"],
@@ -515,4 +516,88 @@ fn brk_b_covered_call_encumbrance_works_with_occ_compact_and_dotted_roots() {
         .rejection_reasons
         .iter()
         .any(|r| r.contains("covered_call_share_encumbrance")));
+}
+
+#[tokio::test]
+async fn live_alpaca_list_orders_accepts_dual_type_and_order_type_json() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let alpaca_addr = listener.local_addr().unwrap();
+    let alpaca_app = Router::new().route(
+        "/v2/orders",
+        get(|| async {
+            Json(json!([{
+                "id": "178a8d5c-6700-4a7e-b7f8-def4fb8ef739",
+                "client_order_id": "cid-dual-type-1",
+                "created_at": "2026-12-12T00:40:32.01442Z",
+                "updated_at": "2026-12-12T00:40:32.014865Z",
+                "submitted_at": "2026-12-12T00:40:32.01442Z",
+                "symbol": "TQQQ",
+                "asset_class": "us_equity",
+                "qty": "10",
+                "order_class": "bracket",
+                "order_type": "limit",
+                "type": "limit",
+                "side": "buy",
+                "time_in_force": "day",
+                "limit_price": "75.50",
+                "status": "new",
+                "extended_hours": false,
+                "legs": [{
+                    "id": "22222222-6700-4a7e-b7f8-def4fb8ef739",
+                    "client_order_id": "cid-dual-type-leg-1",
+                    "symbol": "TQQQ",
+                    "order_type": "stop",
+                    "type": "stop",
+                    "side": "sell",
+                    "time_in_force": "gtc",
+                    "stop_price": "70.00",
+                    "status": "held",
+                    "extended_hours": false
+                }]
+            }]))
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, alpaca_app).await.unwrap();
+    });
+
+    let dir = tempdir().unwrap();
+    let live_locks = LiveSafetyLocks {
+        allow_live_execution: true,
+        confirm_live_execution: true,
+    };
+    let live_creds = AlpacaCredentials::new(
+        ExecutionEnvironment::Live,
+        "AKLIVEDUALTYPETEST12",
+        "live_secret_dual_type_test",
+    )
+    .unwrap();
+    let alpaca_cfg = AlpacaPluginConfig::new(ExecutionEnvironment::Live, live_creds, live_locks)
+        .with_loopback_url(format!("http://{alpaca_addr}"));
+    let registry = PluginRegistry::new("alpaca");
+    registry
+        .register(Arc::new(AlpacaPlugin::new(alpaca_cfg).unwrap()))
+        .unwrap();
+
+    let mut srv_cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
+    srv_cfg.environment = ExecutionEnvironment::Live;
+    srv_cfg.live_locks = live_locks;
+    srv_cfg.risk_policy.environment = ExecutionEnvironment::Live;
+
+    let state = GatewayState::new(srv_cfg, registry).unwrap();
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_url = format!("http://{}", gw_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(gw_listener, build_router(state)).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .get(format!("{gw_url}/v1/orders"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["orders"][0]["symbol"], "TQQQ");
+    assert_eq!(body["orders"][0]["order_type"], "limit");
 }
