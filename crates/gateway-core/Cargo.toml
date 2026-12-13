@@ -9,7 +9,7 @@ description = "WASM-ready core domain types, Protobuf wire contracts, fixed-poin
 
 [features]
 default = ["native"]
-native = ["dep:getrandom", "dep:tempfile", "chrono/clock"]
+native = ["dep:getrandom", "dep:tempfile", "chrono/clock", "omni-policy/native"]
 
 [dependencies]
 aes.workspace = true
@@ -21,6 +21,7 @@ chrono-tz.workspace = true
 getrandom = { workspace = true, optional = true }
 hex.workspace = true
 hmac.workspace = true
+omni-policy.workspace = true
 prost.workspace = true
 regex.workspace = true
 serde.workspace = true

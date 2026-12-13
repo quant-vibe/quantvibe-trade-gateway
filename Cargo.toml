@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/quant-vibe/quantvibe-trade-gateway"
 authors = ["QuantVibe Contributors"]
@@ -33,6 +33,7 @@ futures-util = "0.3"
 getrandom = "0.2"
 hex = "0.4"
 hmac = "0.12"
+omni-policy = { git = "https://github.com/omnisolo-llc/omni-policy", tag = "v0.1.0", default-features = false, features = ["trading"] }
 percent-encoding = "2"
 prost = "0.14"
 regex = "1"
