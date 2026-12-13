@@ -25,4 +25,6 @@ pub use fill_watcher::{
 };
 pub use notify_hub::{BarkConfig, NotifyHubConfig, NotifyHubDeliveryReceipt, NotifyHubTransport};
 pub use routes::build_router;
-pub use state::{GatewayConfigFile, GatewayServerConfig, GatewayState};
+pub use state::{
+    GatewayConfigFile, GatewayServerConfig, GatewayState, DEFAULT_READYZ_PROBE_TIMEOUT_MS,
+};

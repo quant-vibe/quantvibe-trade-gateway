@@ -19,10 +19,10 @@ use gateway_core::vault::{atomic_write_0600_file, read_non_symlink_file, validat
 use gateway_core::{
     redact_secrets, validate_alert_destination_url, Account, AlertDestinationKind,
     AlertDestinationStatus, ApprovalStatus, CredentialStatus, ExecutionEnvironment, Fill,
-    FixedDecimal, GatewayError, IdempotencyLedger, KillSwitchState, LiveSafetyLocks, OrderRequest,
-    PendingApprovalOrder, RiskPolicyConfig, SaveAlertDestinationRequest, SaveCredentialsRequest,
-    SecretString, TradeAlert, TradeAlertKind, TradeAlertLedger, UserTradingPreferences,
-    WashSaleCooldown, WashSaleLossEvent, WriteOnlyCredentialVault,
+    FixedDecimal, GatewayError, HealthStatus, IdempotencyLedger, KillSwitchState, LiveSafetyLocks,
+    OrderRequest, PendingApprovalOrder, RiskPolicyConfig, SaveAlertDestinationRequest,
+    SaveCredentialsRequest, SecretString, TradeAlert, TradeAlertKind, TradeAlertLedger,
+    UserTradingPreferences, WashSaleCooldown, WashSaleLossEvent, WriteOnlyCredentialVault,
     extract_realized_loss_events_from_fills, reconstruct_wash_sale_cooldowns,
 };
 use gateway_plugin_sdk::{PluginManifest, PluginRegistry};
@@ -35,7 +35,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
@@ -46,6 +46,8 @@ const ALERT_DESTINATIONS_FILE_NAME: &str = "alert_destinations.json";
 const WASH_SALE_LOSSES_FILE_NAME: &str = "wash_sale_losses.json";
 const MAX_PERSISTED_WASH_SALE_LOSSES: usize = 2_000;
 const MAX_RESOLVED_PENDING_APPROVALS: usize = 500;
+pub const DEFAULT_READYZ_PROBE_TIMEOUT_MS: u64 = 3_500;
+const PLUGIN_HEALTH_CACHE_TTL: Duration = Duration::from_secs(120);
 pub const ALERT_VAULT_PLUGIN_ID: &str = "alert_destination";
 
 fn prune_resolved_approvals(map: &mut BTreeMap<String, PendingApprovalOrder>) {
@@ -232,6 +234,8 @@ pub struct GatewayServerConfig {
     pub callback_retry_base_delay: Duration,
     /// Base delay for gateway-owned exit arming retries after transient broker 429/503/timeouts.
     pub exit_retry_base_delay: Duration,
+    /// Hard ceiling for blocking broker `health()` checks on `GET /readyz` (strictly below k3s `timeoutSeconds: 5`).
+    pub readyz_probe_timeout: Duration,
 }
 
 impl fmt::Debug for GatewayServerConfig {
@@ -271,6 +275,7 @@ impl GatewayServerConfig {
             callback_retry_attempts: DEFAULT_CALLBACK_RETRY_ATTEMPTS,
             callback_retry_base_delay: Duration::from_millis(DEFAULT_CALLBACK_RETRY_BASE_MS),
             exit_retry_base_delay: Duration::from_millis(DEFAULT_EXIT_RETRY_BASE_MS),
+            readyz_probe_timeout: Duration::from_millis(DEFAULT_READYZ_PROBE_TIMEOUT_MS),
         }
     }
 }
@@ -315,6 +320,8 @@ pub struct GatewayState {
     /// Serializes order evaluation, replacement, approval, and submission so concurrent requests
     /// cannot race risk limits or Stage B approvals.
     pub order_gate_lock: AsyncMutex<()>,
+    /// Latest broker readiness health snapshot recorded by `/readyz`, read lock-free/non-blocking by `/healthz`.
+    cached_plugin_health: RwLock<Option<(String, HealthStatus, Instant)>>,
 }
 
 impl GatewayState {
@@ -487,6 +494,7 @@ impl GatewayState {
             daily_pnl: RwLock::new(FixedDecimal::ZERO),
             seen_fill_ids: RwLock::new((false, HashSet::new())),
             order_gate_lock: AsyncMutex::new(()),
+            cached_plugin_health: RwLock::new(None),
         });
 
         for qpath in quarantined_files {
@@ -508,6 +516,31 @@ impl GatewayState {
         }
 
         Ok(state)
+    }
+
+    /// Record the most recent broker readiness snapshot for non-blocking `/healthz` reporting.
+    pub fn record_plugin_health(&self, plugin_id: &str, status: HealthStatus) {
+        if let Ok(mut guard) = self.cached_plugin_health.write() {
+            *guard = Some((plugin_id.to_string(), status, Instant::now()));
+        }
+    }
+
+    /// Clear any cached readiness status (for instance after hot-reloading broker credentials).
+    pub fn invalidate_cached_plugin_health(&self) {
+        if let Ok(mut guard) = self.cached_plugin_health.write() {
+            *guard = None;
+        }
+    }
+
+    /// Read the most recent readiness snapshot for `plugin_id` if still fresh.
+    pub fn cached_plugin_health(&self, plugin_id: &str) -> Option<HealthStatus> {
+        let guard = self.cached_plugin_health.read().ok()?;
+        let (cached_id, status, checked_at) = guard.as_ref()?;
+        if cached_id == plugin_id && checked_at.elapsed() <= PLUGIN_HEALTH_CACHE_TTL {
+            Some(status.clone())
+        } else {
+            None
+        }
     }
 
     fn persist_kill_switch(&self, ks: &KillSwitchState) -> Result<(), GatewayError> {
@@ -1213,6 +1246,7 @@ impl GatewayState {
                 }
                 let plugin = AlpacaPlugin::new(cfg)?;
                 self.registry.register(Arc::new(plugin))?;
+                self.invalidate_cached_plugin_health();
                 Ok(true)
             }
             "robinhood" => {
@@ -1238,6 +1272,7 @@ impl GatewayState {
                 }
                 let plugin = RobinhoodPlugin::new(cfg)?;
                 self.registry.register(Arc::new(plugin))?;
+                self.invalidate_cached_plugin_health();
                 Ok(true)
             }
             _ => Ok(false),
