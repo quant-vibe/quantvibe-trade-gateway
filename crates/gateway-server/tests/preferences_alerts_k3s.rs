@@ -382,3 +382,142 @@ async fn k3s_healthz_and_readyz_probes_reflect_broker_readiness() {
     assert_eq!(http.get(format!("{base}/healthz")).send().await.unwrap().status(), 200);
     assert_eq!(http.get(format!("{base}/readyz")).send().await.unwrap().status(), 503);
 }
+
+struct HangingHealthPlugin {
+    delay: std::time::Duration,
+}
+
+#[async_trait]
+impl BrokerPlugin for HangingHealthPlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            id: "hanging-broker".into(),
+            name: "Hanging Test Broker".into(),
+            version: "0.1.0".into(),
+            protocol_version: PLUGIN_PROTOCOL_VERSION.into(),
+            transport: PluginTransport::Builtin,
+            environment: ExecutionEnvironment::Paper,
+            description: "Simulates an unresponsive broker API during /healthz and /readyz checks".into(),
+            capabilities: PluginCapabilities::default(),
+            credential_fields: Vec::new(),
+        }
+    }
+
+    async fn health(&self) -> Result<HealthStatus, GatewayError> {
+        tokio::time::sleep(self.delay).await;
+        Ok(HealthStatus {
+            ok: true,
+            plugin_id: "hanging-broker".into(),
+            environment: ExecutionEnvironment::Paper,
+            message: "eventually recovered".into(),
+            latency_ms: Some(self.delay.as_millis() as u64),
+        })
+    }
+
+    async fn get_account(&self) -> Result<Account, GatewayError> {
+        Err(GatewayError::Unavailable("stalled".into()))
+    }
+    async fn list_positions(&self) -> Result<Vec<Position>, GatewayError> {
+        Ok(Vec::new())
+    }
+    async fn list_orders(&self, _filter: &OrderFilter) -> Result<Vec<Order>, GatewayError> {
+        Ok(Vec::new())
+    }
+    async fn list_fills(&self, _filter: &FillFilter) -> Result<Vec<Fill>, GatewayError> {
+        Ok(Vec::new())
+    }
+    async fn get_asset(&self, _symbol: &str) -> Result<Asset, GatewayError> {
+        Err(GatewayError::NotFound("none".into()))
+    }
+    async fn submit_order(&self, _request: &OrderRequest) -> Result<Order, GatewayError> {
+        Err(GatewayError::Unavailable("stalled".into()))
+    }
+    async fn cancel_order(&self, _order_id: &str) -> Result<(), GatewayError> {
+        Ok(())
+    }
+    async fn replace_order(
+        &self,
+        _order_id: &str,
+        _request: &ReplaceOrderRequest,
+    ) -> Result<Order, GatewayError> {
+        Err(GatewayError::Unavailable("stalled".into()))
+    }
+    async fn get_order_by_client_id(
+        &self,
+        _client_order_id: &str,
+    ) -> Result<Option<Order>, GatewayError> {
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn k3s_healthz_never_blocks_and_readyz_times_out_cleanly_on_stalled_broker() {
+    let dir = tempdir().unwrap();
+    let registry = PluginRegistry::new("hanging-broker");
+    registry
+        .register(Arc::new(HangingHealthPlugin {
+            delay: std::time::Duration::from_secs(10),
+        }))
+        .unwrap();
+
+    let mut cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
+    // Production default must remain strictly under k3s readinessProbe timeoutSeconds=5.
+    assert!(cfg.readyz_probe_timeout < std::time::Duration::from_secs(5));
+    cfg.readyz_probe_timeout = std::time::Duration::from_millis(150);
+
+    let state = GatewayState::new(cfg, registry).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+
+    // 1. /healthz must return 200 almost instantaneously even though plugin.health() sleeps 10s.
+    let started = std::time::Instant::now();
+    let health_resp = http.get(format!("{base}/healthz")).send().await.unwrap();
+    assert_eq!(health_resp.status(), 200);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(250),
+        "/healthz blocked for {:?}",
+        started.elapsed()
+    );
+    let health_json: Value = health_resp.json().await.unwrap();
+    assert_eq!(health_json["ok"], true);
+    assert_eq!(health_json["default_plugin"], "hanging-broker");
+
+    // 2. /readyz must bound plugin.health() and fail closed with 503 shortly after readyz_probe_timeout.
+    let ready_started = std::time::Instant::now();
+    let ready_resp = http.get(format!("{base}/readyz")).send().await.unwrap();
+    assert_eq!(ready_resp.status(), 503);
+    assert!(
+        ready_started.elapsed() < std::time::Duration::from_secs(1),
+        "/readyz exceeded bounded timeout: {:?}",
+        ready_started.elapsed()
+    );
+    let ready_json: Value = ready_resp.json().await.unwrap();
+    assert_eq!(ready_json["ready"], false);
+    assert!(
+        ready_json["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out"),
+        "expected timeout detail in /readyz response: {ready_json}"
+    );
+
+    // 3. Subsequent /healthz still returns 200 immediately while surfacing the cached timeout status.
+    let cached_started = std::time::Instant::now();
+    let cached_resp = http.get(format!("{base}/healthz")).send().await.unwrap();
+    assert_eq!(cached_resp.status(), 200);
+    assert!(cached_started.elapsed() < std::time::Duration::from_millis(250));
+    let cached_json: Value = cached_resp.json().await.unwrap();
+    assert_eq!(cached_json["ok"], false);
+    assert!(
+        cached_json["plugin_health"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out"),
+        "expected cached timeout message in /healthz: {cached_json}"
+    );
+}

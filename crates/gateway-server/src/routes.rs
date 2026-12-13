@@ -30,11 +30,12 @@ use gateway_core::proto::{
 };
 use gateway_core::{
     build_effective_replaced_order_request, evaluate_pre_trade_policy, is_occ_option_symbol,
-    ApprovalStatus, Asset, AssetClass, FillFilter, GatewayError, MarketClock, Order, OrderFilter,
-    OrderRequest, OrderStatus, PendingApprovalOrder, PolicyContext, PolicyDecision,
+    ApprovalStatus, Asset, AssetClass, FillFilter, GatewayError, HealthStatus, MarketClock, Order,
+    OrderFilter, OrderRequest, OrderStatus, PendingApprovalOrder, PolicyContext, PolicyDecision,
     ReplaceOrderRequest, SaveAlertDestinationRequest, SaveCredentialsRequest, TradeAlertKind,
     UserTradingPreferences, WashSalePolicy,
 };
+use std::time::{Duration, Instant};
 use gateway_plugin_sdk::{
     dispatch_proto_request, enforce_no_policy_weakening, execute_approved_order_pipeline,
     execute_two_layer_order_pipeline, gateway_error_to_proto, BrokerPlugin, PipelineOutcome,
@@ -1264,20 +1265,30 @@ fn proto_rpc_error_response(state: &GatewayState, req_id: u64, err: GatewayError
     proto_bytes_response(StatusCode::OK, encode_proto(&resp))
 }
 
-/// Fast k3s liveness probe (`GET /healthz`).
+/// Fast non-blocking k3s liveness probe (`GET /healthz`).
+///
+/// Must NEVER await external broker HTTP calls, so upstream broker outages/timeouts cannot
+/// stall kubelet liveness checks and crash-loop healthy gateway pods. Reports the most recent
+/// `/readyz` plugin snapshot when available, or local plugin-registration readiness before the
+/// first `/readyz` poll completes.
 async fn healthz(State(state): State<Arc<GatewayState>>) -> Response {
     let default_id = state.registry.default_plugin_id();
     let ks = state.current_kill_switch();
     let plugin_health = match state.registry.resolve(None) {
-        Ok(plugin) => match plugin.health().await {
-            Ok(h) => json!(h),
-            Err(e) => json!({
-                "ok": false,
-                "plugin_id": default_id,
-                "environment": state.config.environment,
-                "message": state.scrub_error_text(&e.to_string()),
-            }),
-        },
+        Ok(plugin) => {
+            if let Some(cached) = state.cached_plugin_health(&default_id) {
+                json!(cached)
+            } else {
+                let meta = plugin.metadata();
+                json!(HealthStatus {
+                    ok: true,
+                    plugin_id: meta.id,
+                    environment: meta.environment,
+                    message: "gateway alive (readiness check pending)".to_string(),
+                    latency_ms: None,
+                })
+            }
+        }
         Err(e) => json!({
             "ok": false,
             "plugin_id": default_id,
@@ -1303,42 +1314,91 @@ async fn healthz(State(state): State<Arc<GatewayState>>) -> Response {
     .into_response()
 }
 
-/// Strict k3s readiness probe (`GET /readyz`) — returns `200 OK` iff the active broker plugin
-/// is registered and passes its live health check; otherwise `503 Service Unavailable`.
+/// Strict bounded k3s readiness probe (`GET /readyz`) — returns `200 OK` iff the active broker
+/// plugin is registered and passes its live health check within `readyz_probe_timeout`;
+/// otherwise `503 Service Unavailable`.
 async fn readyz(State(state): State<Arc<GatewayState>>) -> Response {
     let default_id = state.registry.default_plugin_id();
+    let timeout_dur = state
+        .config
+        .readyz_probe_timeout
+        .max(Duration::from_millis(1));
+    let started = Instant::now();
     match state.registry.resolve(None) {
-        Ok(plugin) => match plugin.health().await {
-            Ok(h) if h.ok => (
-                StatusCode::OK,
-                Json(json!({
-                    "ready": true,
-                    "plugin_id": default_id,
-                    "environment": state.config.environment,
-                    "health": h,
-                })),
-            )
-                .into_response(),
-            Ok(h) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "ready": false,
-                    "plugin_id": default_id,
-                    "environment": state.config.environment,
-                    "health": h,
-                })),
-            )
-                .into_response(),
-            Err(e) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "ready": false,
-                    "plugin_id": default_id,
-                    "environment": state.config.environment,
-                    "detail": state.scrub_error_text(&e.to_string()),
-                })),
-            )
-                .into_response(),
+        Ok(plugin) => match tokio::time::timeout(timeout_dur, plugin.health()).await {
+            Ok(Ok(h)) if h.ok => {
+                state.record_plugin_health(&default_id, h.clone());
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ready": true,
+                        "plugin_id": default_id,
+                        "environment": state.config.environment,
+                        "health": h,
+                    })),
+                )
+                    .into_response()
+            }
+            Ok(Ok(h)) => {
+                state.record_plugin_health(&default_id, h.clone());
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ready": false,
+                        "plugin_id": default_id,
+                        "environment": state.config.environment,
+                        "health": h,
+                    })),
+                )
+                    .into_response()
+            }
+            Ok(Err(e)) => {
+                let detail = state.scrub_error_text(&e.to_string());
+                let status = HealthStatus {
+                    ok: false,
+                    plugin_id: default_id.clone(),
+                    environment: state.config.environment,
+                    message: detail.clone(),
+                    latency_ms: Some(started.elapsed().as_millis() as u64),
+                };
+                state.record_plugin_health(&default_id, status.clone());
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ready": false,
+                        "plugin_id": default_id,
+                        "environment": state.config.environment,
+                        "detail": detail,
+                        "health": status,
+                    })),
+                )
+                    .into_response()
+            }
+            Err(_) => {
+                let detail = format!(
+                    "broker readiness check timed out after {}ms",
+                    timeout_dur.as_millis()
+                );
+                let status = HealthStatus {
+                    ok: false,
+                    plugin_id: default_id.clone(),
+                    environment: state.config.environment,
+                    message: detail.clone(),
+                    latency_ms: Some(timeout_dur.as_millis() as u64),
+                };
+                state.record_plugin_health(&default_id, status.clone());
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "ready": false,
+                        "plugin_id": default_id,
+                        "environment": state.config.environment,
+                        "detail": detail,
+                        "health": status,
+                    })),
+                )
+                    .into_response()
+            }
         },
         Err(e) => (
             StatusCode::SERVICE_UNAVAILABLE,

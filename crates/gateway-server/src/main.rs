@@ -480,6 +480,9 @@ async fn main() {
                 exit_retry_base_delay: std::time::Duration::from_millis(
                     DEFAULT_EXIT_RETRY_BASE_MS,
                 ),
+                readyz_probe_timeout: std::time::Duration::from_millis(
+                    gateway_server::DEFAULT_READYZ_PROBE_TIMEOUT_MS,
+                ),
             };
 
             let state = match GatewayState::new(server_cfg, registry) {
