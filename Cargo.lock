@@ -31,7 +31,7 @@ dependencies = [
 [[package]]
 name = "alpaca-markets"
 version = "0.2.0"
-source = "git+https://github.com/quant-vibe/alpaca.git?tag=v0.2.0#b11294a18adfcca7e907a58d3c2bce97184314cf"
+source = "git+https://github.com/quant-vibe/alpaca.git?rev=e17ecdb7ba2f96bf9b93b5e07e0502287c59b050#e17ecdb7ba2f96bf9b93b5e07e0502287c59b050"
 dependencies = [
  "chrono",
  "percent-encoding",
@@ -1880,7 +1880,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
