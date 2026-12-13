@@ -7,6 +7,7 @@
 //! (`--no-default-features`) for Cloudflare Workers and Queues.
 
 pub mod alerts;
+pub mod cedar_guard;
 pub mod decimal;
 pub mod dlp;
 pub mod error;
@@ -24,6 +25,10 @@ pub mod wash_sale;
 pub use alerts::{
     validate_alert_destination_url, AlertDestinationKind, AlertDestinationStatus,
     SaveAlertDestinationRequest, TradeAlert, TradeAlertKind, TradeAlertLedger,
+};
+pub use cedar_guard::{
+    authorize_cedar_cancel_order, authorize_cedar_live_execution, evaluate_cedar_pre_trade,
+    evaluate_cedar_pre_trade_with_engine, CedarGuardOutcome,
 };
 pub use decimal::{DecimalError, FixedDecimal, NANOS_PER_UNIT};
 pub use dlp::{redact_secrets, SecretString};

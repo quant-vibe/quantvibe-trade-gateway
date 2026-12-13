@@ -77,6 +77,15 @@ impl LiveSafetyLocks {
                 "live execution locked: QUANT_CONFIRM_LIVE_EXECUTION=true is required".to_string(),
             ));
         }
+        if expected_env.is_live() || plugin_env.is_live() {
+            crate::cedar_guard::authorize_cedar_live_execution(
+                "gateway",
+                self,
+                expected_env,
+                plugin_env,
+                false,
+            )?;
+        }
         Ok(())
     }
 }
@@ -2461,6 +2470,25 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
         }
     }
 
+    // 9. Canonical omni-policy AWS Cedar trading baseline guard (fail-closed, non-overridable).
+    let cedar_outcome = crate::cedar_guard::evaluate_cedar_pre_trade(
+        order,
+        ctx,
+        &canonical_symbol,
+        &asset_class,
+        effective_risk_notional,
+        risk_reducing,
+    );
+    if let Some(ref reason) = cedar_outcome.denial_reason {
+        record("omni_policy_cedar", false, reason.clone());
+    } else {
+        record(
+            "omni_policy_cedar",
+            true,
+            format!("bundle={} verified", cedar_outcome.bundle_hash),
+        );
+    }
+
     let (requires_approval, approval_reason) = if !rejections.is_empty() || risk_reducing {
         (false, None)
     } else if ctx.config.require_approval {
@@ -2478,9 +2506,13 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                     "order risk notional (${notional}) meets/exceeds approval_threshold_usd (${thresh})"
                 )),
             )
+        } else if cedar_outcome.requires_approval {
+            (true, cedar_outcome.approval_reason)
         } else {
             (false, None)
         }
+    } else if cedar_outcome.requires_approval {
+        (true, cedar_outcome.approval_reason)
     } else {
         (false, None)
     };

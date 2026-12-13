@@ -1178,6 +1178,19 @@ async fn protobuf_rpc_endpoint(
                 Err(e) => return proto_rpc_error_response(&state, req_id, e),
             };
             let order_id = cancel_req.order_id.clone();
+            let meta = plugin.metadata();
+            let is_live = meta.environment.is_live() || state.config.environment.is_live();
+            let live_enabled = is_live && state.config.live_locks.is_live_unlocked();
+            if let Err(e) = gateway_core::authorize_cedar_cancel_order(
+                &meta.id,
+                &meta.id,
+                &meta.id,
+                &order_id,
+                is_live,
+                live_enabled,
+            ) {
+                return proto_rpc_error_response(&state, req_id, e);
+            }
             match plugin.cancel_order(&order_id).await {
                 Ok(()) => {
                     let _ = state
@@ -1759,6 +1772,19 @@ async fn cancel_order(
         Ok(p) => p,
         Err(e) => return error_response(&state, &headers, e),
     };
+    let meta = plugin.metadata();
+    let is_live = meta.environment.is_live() || state.config.environment.is_live();
+    let live_enabled = is_live && state.config.live_locks.is_live_unlocked();
+    if let Err(e) = gateway_core::authorize_cedar_cancel_order(
+        &meta.id,
+        &meta.id,
+        &meta.id,
+        &id,
+        is_live,
+        live_enabled,
+    ) {
+        return error_response(&state, &headers, e);
+    }
     match plugin.cancel_order(&id).await {
         Ok(()) => {
             let _ = state
