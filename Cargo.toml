@@ -15,7 +15,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
-repository = "https://github.com/quant-vibe/quantvibe-trade-gateway"
+repository = "https://github.com/quant-vibe/trade-gateway"
 authors = ["QuantVibe Contributors"]
 
 [workspace.dependencies]
@@ -36,6 +36,8 @@ hmac = "0.12"
 omni-policy = { git = "https://github.com/omnisolo-llc/omni-policy", tag = "v0.1.0", default-features = false, features = ["trading"] }
 percent-encoding = "2"
 prost = "0.14"
+proto-plugin-transport = { git = "https://github.com/quant-vibe/api.git", tag = "v0.1.0", default-features = false }
+quantvibe-trade-gateway-proto = { git = "https://github.com/quant-vibe/api.git", tag = "v0.1.0" }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "gzip"] }
 serde = { version = "1", features = ["derive"] }

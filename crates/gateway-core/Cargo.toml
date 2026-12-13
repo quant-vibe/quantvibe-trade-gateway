@@ -23,6 +23,7 @@ hex.workspace = true
 hmac.workspace = true
 omni-policy.workspace = true
 prost.workspace = true
+quantvibe-trade-gateway-proto.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

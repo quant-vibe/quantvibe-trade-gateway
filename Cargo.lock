@@ -884,6 +884,7 @@ dependencies = [
  "hmac",
  "omni-policy",
  "prost",
+ "quantvibe-trade-gateway-proto",
  "regex",
  "serde",
  "serde_json",
@@ -902,11 +903,10 @@ dependencies = [
  "bytes",
  "gateway-core",
  "prost",
- "reqwest",
+ "proto-plugin-transport",
  "serde",
  "serde_json",
  "tokio",
- "url",
 ]
 
 [[package]]
@@ -1947,6 +1947,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "proto-plugin-transport"
+version = "0.1.0"
+source = "git+https://github.com/quant-vibe/api.git?tag=v0.1.0#c426105378f3e9fb3590e98aff2fa11620c1f65b"
+dependencies = [
+ "prost",
+ "reqwest",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "psm"
 version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1954,6 +1966,16 @@ checksum = "4dcd034599e63b970727f70d79e02d62390a4a84f7c6b827c27c46d5ac3fa622"
 dependencies = [
  "ar_archive_writer",
  "cc",
+]
+
+[[package]]
+name = "quantvibe-trade-gateway-proto"
+version = "0.1.0"
+source = "git+https://github.com/quant-vibe/api.git?tag=v0.1.0#c426105378f3e9fb3590e98aff2fa11620c1f65b"
+dependencies = [
+ "prost",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]

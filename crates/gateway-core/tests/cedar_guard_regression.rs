@@ -210,10 +210,17 @@ fn cedar_guard_enforces_live_kill_switch_caps_symbols_and_approval() {
 
     // 7. Full evaluate_pre_trade_policy emits omni_policy_cedar verdict
     let full = evaluate_pre_trade_policy(&sample_order("AAPL", 10), &live_ctx);
-    assert!(full.verdicts.iter().any(|v| v.rule_id == "omni_policy_cedar" && v.passed));
+    assert!(full
+        .verdicts
+        .iter()
+        .any(|v| v.rule_id == "omni_policy_cedar" && v.passed));
 
     // 8. CancelOrder allows same-account (even if live kill switch active) and blocks cross-account
-    assert!(authorize_cedar_cancel_order("acct-1", "acct-1", "alpaca", "ord-1", true, false).is_ok());
-    assert!(authorize_cedar_cancel_order("acct-2", "acct-1", "alpaca", "ord-1", true, true).is_err());
+    assert!(
+        authorize_cedar_cancel_order("acct-1", "acct-1", "alpaca", "ord-1", true, false).is_ok()
+    );
+    assert!(
+        authorize_cedar_cancel_order("acct-2", "acct-1", "alpaca", "ord-1", true, true).is_err()
+    );
     assert!(authorize_cedar_cancel_order("acct-1", "acct-1", "alpaca", "", false, false).is_err());
 }

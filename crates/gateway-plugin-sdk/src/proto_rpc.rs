@@ -5,12 +5,14 @@
 
 use crate::contract::{BrokerPlugin, PLUGIN_PROTOCOL_VERSION};
 use gateway_core::proto::{
-    decode_proto, encode_proto, PluginRpcRequest, PluginRpcRequestPayload, PluginRpcResponse,
-    PluginRpcResponsePayload, ProtoCancelOrderResponse, ProtoGatewayRpcError,
-    ProtoGetClockResponse, ProtoGetOrderByClientIdResponse, ProtoListFillsResponse,
-    ProtoListOrdersResponse, ProtoListPositionsResponse, ProtoPluginMetadata,
+    decode_proto, encode_proto, proto_replace_order_request_into_domain, PluginRpcRequest,
+    PluginRpcRequestPayload, PluginRpcResponse, PluginRpcResponsePayload, ProtoCancelOrderResponse,
+    ProtoGatewayRpcError, ProtoGetClockResponse, ProtoGetOrderByClientIdResponse,
+    ProtoListFillsResponse, ProtoListOrdersResponse, ProtoListPositionsResponse,
+    ProtoPluginMetadata,
 };
 use gateway_core::{redact_secrets, FillFilter, GatewayError, OrderFilter, OrderRequest};
+use proto_plugin_transport::{decode_proto_frame, encode_proto_frame, FrameCodec};
 
 /// Hard safety limit on a single length-delimited Protobuf plugin frame (4 MiB).
 pub const MAX_PROTO_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -52,47 +54,27 @@ pub fn proto_error_to_gateway(err: ProtoGatewayRpcError) -> GatewayError {
 
 /// Encode a `PluginRpcRequest` or `PluginRpcResponse` with a 4-byte big-endian length prefix.
 pub fn encode_rpc_frame<M: prost::Message>(msg: &M) -> Result<Vec<u8>, GatewayError> {
-    let body = encode_proto(msg);
-    if body.len() > MAX_PROTO_FRAME_BYTES {
-        return Err(GatewayError::PluginProtocol(format!(
-            "protobuf frame size {} exceeds max {MAX_PROTO_FRAME_BYTES}",
-            body.len()
-        )));
-    }
-    let len = u32::try_from(body.len())
-        .map_err(|_| GatewayError::PluginProtocol("protobuf frame overflow".to_string()))?;
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(&body);
-    Ok(out)
+    encode_proto_frame(FrameCodec::BeU32, msg, MAX_PROTO_FRAME_BYTES)
+        .map_err(|e| GatewayError::PluginProtocol(e.to_string()))
 }
 
 /// Decode a single 4-byte big-endian length-prefixed Protobuf frame from a complete slice.
 pub fn decode_rpc_frame<M: prost::Message + Default>(frame: &[u8]) -> Result<M, GatewayError> {
-    if frame.len() < 4 {
-        return Err(GatewayError::PluginProtocol(
-            "truncated protobuf length header".to_string(),
-        ));
-    }
-    let len = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
-    if len > MAX_PROTO_FRAME_BYTES {
-        return Err(GatewayError::PluginProtocol(format!(
-            "protobuf frame length {len} exceeds max {MAX_PROTO_FRAME_BYTES}"
-        )));
-    }
-    if frame.len() < 4 + len {
-        return Err(GatewayError::PluginProtocol(
-            "truncated protobuf frame payload".to_string(),
-        ));
-    }
-    decode_proto(&frame[4..4 + len])
+    decode_proto_frame(FrameCodec::BeU32, frame, MAX_PROTO_FRAME_BYTES).map_err(|e| match e {
+        proto_plugin_transport::TransportError::ProtobufDecode(de) => {
+            GatewayError::Parse(format!("protobuf decode failed: {de}"))
+        }
+        other => GatewayError::PluginProtocol(other.to_string()),
+    })
 }
 
 fn error_response(request_id: u64, err: GatewayError) -> PluginRpcResponse {
     PluginRpcResponse {
         protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
         request_id,
-        payload: Some(PluginRpcResponsePayload::Error(gateway_error_to_proto(&err))),
+        payload: Some(PluginRpcResponsePayload::Error(gateway_error_to_proto(
+            &err,
+        ))),
     }
 }
 
@@ -169,7 +151,7 @@ pub async fn dispatch_proto_request(
                 order_id: r.order_id,
             })
         }),
-        PluginRpcRequestPayload::ReplaceOrder(r) => match r.into_domain() {
+        PluginRpcRequestPayload::ReplaceOrder(r) => match proto_replace_order_request_into_domain(r) {
             Ok((order_id, replace_req)) => plugin
                 .replace_order(&order_id, &replace_req)
                 .await

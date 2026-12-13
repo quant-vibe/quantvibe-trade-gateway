@@ -3,8 +3,8 @@
 
 use async_trait::async_trait;
 use gateway_core::proto::{
-    ProtoCredentialFieldSpec, ProtoExecutionEnvironment, ProtoPluginCapabilities,
-    ProtoPluginMetadata, ProtoPluginTransport,
+    proto_execution_environment_to_domain, ProtoCredentialFieldSpec, ProtoExecutionEnvironment,
+    ProtoPluginCapabilities, ProtoPluginMetadata, ProtoPluginTransport,
 };
 use gateway_core::vault::validate_profile_id;
 use gateway_core::{
@@ -134,7 +134,7 @@ impl From<ProtoPluginMetadata> for PluginMetadata {
             version: m.version,
             protocol_version: m.protocol_version,
             transport,
-            environment: ProtoExecutionEnvironment::to_domain(m.environment),
+            environment: proto_execution_environment_to_domain(m.environment),
             description: m.description,
             capabilities: m.capabilities.map(Into::into).unwrap_or_default(),
             credential_fields: m.credential_fields.into_iter().map(Into::into).collect(),

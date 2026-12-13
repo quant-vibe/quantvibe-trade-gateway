@@ -1,24 +1,22 @@
 //! Out-of-process length-delimited binary **Protobuf** plugin transport over `stdin` / `stdout`.
 
 use crate::contract::{BrokerPlugin, PluginManifest, PluginMetadata, PLUGIN_PROTOCOL_VERSION};
-use crate::proto_rpc::{
-    dispatch_proto_request, encode_rpc_frame, proto_error_to_gateway, MAX_PROTO_FRAME_BYTES,
-};
+use crate::proto_rpc::{dispatch_proto_request, proto_error_to_gateway, MAX_PROTO_FRAME_BYTES};
 use async_trait::async_trait;
 use gateway_core::proto::{
-    decode_proto, PluginRpcRequest, PluginRpcRequestPayload, PluginRpcResponse,
-    PluginRpcResponsePayload, ProtoCancelOrderRequest, ProtoEmpty, ProtoGetAssetRequest,
-    ProtoGetClockRequest, ProtoGetOrderByClientIdRequest, ProtoListFillsRequest,
-    ProtoListOrdersRequest, ProtoReplaceOrderRequest, ProtoSubmitOrderRequest,
+    decode_proto, encode_proto, proto_replace_order_request_from_domain, PluginRpcRequest,
+    PluginRpcRequestPayload, PluginRpcResponse, PluginRpcResponsePayload, ProtoCancelOrderRequest,
+    ProtoEmpty, ProtoGetAssetRequest, ProtoGetClockRequest, ProtoGetOrderByClientIdRequest,
+    ProtoListFillsRequest, ProtoListOrdersRequest, ProtoSubmitOrderRequest,
 };
 use gateway_core::{
     Account, Asset, Fill, FillFilter, GatewayError, HealthStatus, MarketClock, Order, OrderFilter,
     OrderRequest, Position, ReplaceOrderRequest,
 };
+use proto_plugin_transport::{read_frame_async, write_frame_async, FrameCodec, TransportError};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
@@ -44,21 +42,13 @@ pub async fn serve_stdio_protobuf_plugin<P: BrokerPlugin>(plugin: &P) -> std::io
     let mut stdout = tokio::io::stdout();
 
     loop {
-        let mut len_buf = [0u8; 4];
-        match stdin.read_exact(&mut len_buf).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e),
-        }
-        let frame_len = u32::from_be_bytes(len_buf) as usize;
-        if frame_len > MAX_PROTO_FRAME_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "protobuf frame exceeded MAX_PROTO_FRAME_BYTES",
-            ));
-        }
-        let mut body = vec![0u8; frame_len];
-        stdin.read_exact(&mut body).await?;
+        let body =
+            match read_frame_async(&mut stdin, FrameCodec::BeU32, MAX_PROTO_FRAME_BYTES).await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => break,
+                Err(TransportError::Io(e)) => return Err(e),
+                Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            };
 
         let resp = match decode_proto::<PluginRpcRequest>(&body) {
             Ok(req) => dispatch_proto_request(plugin, req).await,
@@ -70,10 +60,18 @@ pub async fn serve_stdio_protobuf_plugin<P: BrokerPlugin>(plugin: &P) -> std::io
                 )),
             },
         };
-        let encoded = encode_rpc_frame(&resp)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-        stdout.write_all(&encoded).await?;
-        stdout.flush().await?;
+        let encoded = encode_proto(&resp);
+        write_frame_async(
+            &mut stdout,
+            FrameCodec::BeU32,
+            &encoded,
+            MAX_PROTO_FRAME_BYTES,
+        )
+        .await
+        .map_err(|e| match e {
+            TransportError::Io(io_err) => io_err,
+            other => std::io::Error::new(std::io::ErrorKind::InvalidData, other),
+        })?;
     }
     Ok(())
 }
@@ -108,7 +106,9 @@ impl StdioProtobufPlugin {
             metadata: manifest.to_metadata(),
             command,
             args: manifest.args.clone(),
-            timeout: Duration::from_millis(manifest.timeout_ms.unwrap_or(DEFAULT_PLUGIN_TIMEOUT_MS)),
+            timeout: Duration::from_millis(
+                manifest.timeout_ms.unwrap_or(DEFAULT_PLUGIN_TIMEOUT_MS),
+            ),
             next_id: AtomicU64::new(1),
             process: Mutex::new(None),
         })
@@ -163,7 +163,7 @@ impl StdioProtobufPlugin {
             plugin_id: self.metadata.id.clone(),
             payload: Some(payload),
         };
-        let frame = encode_rpc_frame(&req)?;
+        let encoded = encode_proto(&req);
 
         let mut guard = self.process.lock().await;
         if guard.is_none() {
@@ -172,28 +172,33 @@ impl StdioProtobufPlugin {
         let handle = guard.as_mut().expect("child spawned");
 
         let io_fut = async {
-            handle.stdin.write_all(&frame).await.map_err(|e| {
+            write_frame_async(
+                &mut handle.stdin,
+                FrameCodec::BeU32,
+                &encoded,
+                MAX_PROTO_FRAME_BYTES,
+            )
+            .await
+            .map_err(|e| {
                 GatewayError::PluginProtocol(format!("stdio protobuf write failed: {e}"))
             })?;
-            handle.stdin.flush().await.map_err(|e| {
-                GatewayError::PluginProtocol(format!("stdio protobuf flush failed: {e}"))
-            })?;
 
-            let mut len_buf = [0u8; 4];
-            handle.stdout.read_exact(&mut len_buf).await.map_err(|e| {
-                GatewayError::Unavailable(format!("stdio protobuf plugin read header failed: {e}"))
-            })?;
-            let resp_len = u32::from_be_bytes(len_buf) as usize;
-            if resp_len > MAX_PROTO_FRAME_BYTES {
-                return Err(GatewayError::PluginProtocol(format!(
-                    "stdio plugin returned oversized frame ({resp_len} bytes)"
-                )));
+            match read_frame_async(&mut handle.stdout, FrameCodec::BeU32, MAX_PROTO_FRAME_BYTES)
+                .await
+            {
+                Ok(Some(bytes)) => Ok(bytes),
+                Ok(None) => Err(GatewayError::Unavailable(
+                    "stdio protobuf plugin closed stdout before responding".to_string(),
+                )),
+                Err(TransportError::FrameTooLarge { size, .. }) => {
+                    Err(GatewayError::PluginProtocol(format!(
+                        "stdio plugin returned oversized frame ({size} bytes)"
+                    )))
+                }
+                Err(e) => Err(GatewayError::Unavailable(format!(
+                    "stdio protobuf plugin read failed: {e}"
+                ))),
             }
-            let mut resp_bytes = vec![0u8; resp_len];
-            handle.stdout.read_exact(&mut resp_bytes).await.map_err(|e| {
-                GatewayError::Unavailable(format!("stdio protobuf plugin read body failed: {e}"))
-            })?;
-            Ok(resp_bytes)
         };
 
         let resp_bytes = match tokio::time::timeout(self.timeout, io_fut).await {
@@ -235,9 +240,14 @@ impl BrokerPlugin for StdioProtobufPlugin {
     }
 
     async fn health(&self) -> Result<HealthStatus, GatewayError> {
-        match self.call(PluginRpcRequestPayload::Health(ProtoEmpty {})).await? {
+        match self
+            .call(PluginRpcRequestPayload::Health(ProtoEmpty {}))
+            .await?
+        {
             PluginRpcResponsePayload::Health(h) => Ok(h.into()),
-            _ => Err(GatewayError::PluginProtocol("unexpected response variant for health".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected response variant for health".into(),
+            )),
         }
     }
 
@@ -263,7 +273,9 @@ impl BrokerPlugin for StdioProtobufPlugin {
             .await?
         {
             PluginRpcResponsePayload::Account(a) => Account::try_from(a),
-            _ => Err(GatewayError::PluginProtocol("unexpected response variant for get_account".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected response variant for get_account".into(),
+            )),
         }
     }
 
@@ -275,7 +287,9 @@ impl BrokerPlugin for StdioProtobufPlugin {
             PluginRpcResponsePayload::Positions(p) => {
                 p.positions.into_iter().map(Position::try_from).collect()
             }
-            _ => Err(GatewayError::PluginProtocol("unexpected response variant for list_positions".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected response variant for list_positions".into(),
+            )),
         }
     }
 
@@ -289,7 +303,9 @@ impl BrokerPlugin for StdioProtobufPlugin {
             PluginRpcResponsePayload::Orders(o) => {
                 o.orders.into_iter().map(Order::try_from).collect()
             }
-            _ => Err(GatewayError::PluginProtocol("unexpected response variant for list_orders".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected response variant for list_orders".into(),
+            )),
         }
     }
 
@@ -301,7 +317,9 @@ impl BrokerPlugin for StdioProtobufPlugin {
             .await?
         {
             PluginRpcResponsePayload::Fills(f) => f.fills.into_iter().map(Fill::try_from).collect(),
-            _ => Err(GatewayError::PluginProtocol("unexpected response variant for list_fills".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected response variant for list_fills".into(),
+            )),
         }
     }
 
@@ -313,7 +331,9 @@ impl BrokerPlugin for StdioProtobufPlugin {
             .await?
         {
             PluginRpcResponsePayload::Asset(a) => Ok(a.into()),
-            _ => Err(GatewayError::PluginProtocol("unexpected response variant for get_asset".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected response variant for get_asset".into(),
+            )),
         }
     }
 
@@ -325,7 +345,9 @@ impl BrokerPlugin for StdioProtobufPlugin {
             .await?
         {
             PluginRpcResponsePayload::Order(o) => Order::try_from(o),
-            _ => Err(GatewayError::PluginProtocol("unexpected response variant for submit_order".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected response variant for submit_order".into(),
+            )),
         }
     }
 
@@ -339,7 +361,9 @@ impl BrokerPlugin for StdioProtobufPlugin {
             .await?
         {
             PluginRpcResponsePayload::CancelOrder(_) => Ok(()),
-            _ => Err(GatewayError::PluginProtocol("unexpected response variant for cancel_order".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected response variant for cancel_order".into(),
+            )),
         }
     }
 
@@ -350,12 +374,14 @@ impl BrokerPlugin for StdioProtobufPlugin {
     ) -> Result<Order, GatewayError> {
         match self
             .call(PluginRpcRequestPayload::ReplaceOrder(
-                ProtoReplaceOrderRequest::from_domain(order_id, request),
+                proto_replace_order_request_from_domain(order_id, request),
             ))
             .await?
         {
             PluginRpcResponsePayload::Order(o) => Order::try_from(o),
-            _ => Err(GatewayError::PluginProtocol("unexpected response variant for replace_order".into())),
+            _ => Err(GatewayError::PluginProtocol(
+                "unexpected response variant for replace_order".into(),
+            )),
         }
     }
 

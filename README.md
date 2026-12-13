@@ -35,7 +35,7 @@ Open `http://127.0.0.1:8788/` to save broker keys (strictly write-only — zero 
 
 #### Full Suite on a NAS (Pair with `quant-agent`)
 
-For a turnkey NAS deployment that pairs `quantvibe-trade-gateway` (`:8788`) with `quant-agent` (`:8787`) and an optional isolated AI sidecar, follow the exact copy-pasteable 6-step NAS guide in **[`quantvibe-agent` — Full Suite Setup on a NAS](https://github.com/quant-vibe/quantvibe-agent#full-suite-setup-on-a-nas-just-works--step-by-step)**:
+For a turnkey NAS deployment that pairs `quantvibe-trade-gateway` (`:8788`) with `quant-agent` (`:8787`) and an optional isolated AI sidecar, follow the exact copy-pasteable 6-step NAS guide in **[`quant-vibe/agent` — Full Suite Setup on a NAS](https://github.com/quant-vibe/agent#full-suite-setup-on-a-nas-just-works--step-by-step)**:
 
 1. **Generate tokens & bind to your NAS LAN IP:** Set `QUANTVIBE_GATEWAY_BIND_HOST=<NAS_LAN_IP>`, `QUANTVIBE_UI_BIND_HOST=<NAS_LAN_IP>`, and `QUANTVIBE_UI_ALLOWED_HOST=<NAS_LAN_IP>` in `.env` alongside a shared `TRADE_GATEWAY_TOKEN` (`openssl rand -hex 24`), plus `QUANT_GATEWAY_VAULT_KEY` in `.env.gateway` (`chmod 0600`).
 2. **Start the full stack:** Run `docker compose -f docker-compose.byoa.yml up -d` from `quantvibe-agent` (both multi-arch `linux/amd64` + `linux/arm64` images pull automatically from Docker Hub).
@@ -86,7 +86,7 @@ For managed or private cluster hosting (e.g., running your live trading account 
 - **Zero-Leak Write-Only Credential Vault (`0600` Encrypted):**
   - Pure-Rust Encrypt-then-MAC (`AES-128-CBC` + PKCS#7 + `HMAC-SHA256`, domain-separated KDF, CSPRNG IVs, atomic `0600` writes, symlink refusal, key rotation).
   - **Zero reveal — even to the account owner:** `GET /v1/credentials` returns `405 Method Not Allowed`, `GET /v1/credentials/status` returns metadata only (`write_only: true, revealable: false`), and an active DLP scrubber strips saved secrets from every error response even if an upstream broker echoes them back.
-- **Protobuf-First Plugin Protocol (`proto/quantvibe/trade_gateway/v1/trade_gateway.proto`):**
+- **Protobuf-First Plugin Protocol ([`quant-vibe/api` `trade_gateway.proto`](https://github.com/quant-vibe/api/blob/main/proto/quantvibe/trade_gateway/v1/trade_gateway.proto)):**
   - Binary Protobuf (`Content-Type: application/x-protobuf`) on `POST /rpc` and content-negotiated `/v1/*` routes, plus 4-byte length-delimited binary Protobuf framing for out-of-process stdio plugins (`StdioProtobufPlugin`).
   - Built-in plugins: `plugin-alpaca`, `plugin-robinhood`, `plugin-papersim`.
 - **Consolidated Execution Core:**
@@ -131,7 +131,7 @@ For managed or private cluster hosting (e.g., running your live trading account 
 
 ## How to Build & Plug In Your Own Broker
 
-1. **Out-of-process Protobuf Plugin (Any Language, Zero Forking):** Generate bindings from `proto/quantvibe/trade_gateway/v1/trade_gateway.proto` and expose either length-delimited stdio Protobuf (`transport: "stdio_protobuf"`) or HTTP `POST /rpc` `application/x-protobuf` (`transport: "http_protobuf"`). Reference your `plugin.json` manifest (see [`examples/robinhood-plugin-manifest/plugin.json`](examples/robinhood-plugin-manifest/plugin.json)) in `config.toml`.
+1. **Out-of-process Protobuf Plugin (Any Language, Zero Forking):** Generate bindings from the canonical schema in [`quant-vibe/api`](https://github.com/quant-vibe/api/blob/main/proto/quantvibe/trade_gateway/v1/trade_gateway.proto) and expose either length-delimited stdio Protobuf (`transport: "stdio_protobuf"`) or HTTP `POST /rpc` `application/x-protobuf` (`transport: "http_protobuf"`). Reference your `plugin.json` manifest (see [`examples/robinhood-plugin-manifest/plugin.json`](examples/robinhood-plugin-manifest/plugin.json)) in `config.toml`.
 2. **In-process Rust Plugin (Like `crates/plugin-robinhood`):** Implement `gateway_plugin_sdk::BrokerPlugin` including `format_symbol`, `validate_broker_order`, and `customize_wire_order`.
 
 ---
