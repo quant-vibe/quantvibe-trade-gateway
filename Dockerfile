@@ -16,7 +16,6 @@ RUN apt-get update \
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock* ./
-COPY proto ./proto
 COPY crates ./crates
 COPY deploy ./deploy
 
