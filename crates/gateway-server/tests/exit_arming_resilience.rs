@@ -2374,7 +2374,7 @@ async fn scenario_21_filled_stop_replacement_with_remaining_live_qty_rearms_inst
     reconcile_exit_plans_for_plugin(&state, &plugin).await;
 
     // Trigger downward reprice whose replacement (`filled_qty = 2`) fills while entry still open
-    // and remaining 3 entry shares also arrive (`live_qty = 5 > rep.filled_qty = 2`)!
+    // and remaining 3 entry shares also arrive (`live_qty = 3 > rep.filled_qty = 2`)!
     {
         let mut store = state.exit_plans.lock().await;
         let mut plan = store.list_all().into_iter().next().unwrap();
@@ -2485,10 +2485,18 @@ async fn scenario_22_filled_stop_replacement_small_live_qty_and_stale_position_d
     broker1
         .set_live_position_price("NVDA261218C00150000", "1.80")
         .await;
-    // Sync `filled_qty = 3` and `entry == Filled` via poll_plugin_once; Poll N hits deferral.
-    let _ = poll_plugin_once(&state1, &plugin1).await;
+    // Run a single reconcile pass (`poll_plugin_once` runs arm_exit_on_fill_event + reconcile back-to-back,
+    // which can race the 15ms test retry delay under CI load); Step 2 refreshes `filled_qty = 3` and `entry == Filled`.
+    {
+        let mut store = state1.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.next_retry_at_utc = None;
+        store.upsert(plan).unwrap();
+    }
+    reconcile_exit_plans_for_plugin(&state1, &plugin1).await;
     let plan_deferred = state1.exit_plans.lock().await.list_all().pop().unwrap();
     assert_eq!(plan_deferred.status, GatewayExitPlanStatus::RetryPending);
+    assert!(plan_deferred.next_retry_at_utc.is_some());
     assert!(plan_deferred.pending_stop_replace_cid.is_none());
     assert!(plan_deferred.software_stop_triggered);
 

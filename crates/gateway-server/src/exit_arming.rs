@@ -786,6 +786,7 @@ async fn handle_canceled_primary_exit(
                     return Some(Vec::new());
                 }
                 let rep_id = rep.id.clone();
+                plan.software_stop_triggered = true;
                 plan.primary_exit_order_id = Some(rep.id);
                 plan.exit_revision = plan.exit_revision.saturating_add(1);
                 plan.armed_exit_order_ids.clear();
