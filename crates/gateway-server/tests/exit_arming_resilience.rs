@@ -44,6 +44,13 @@ struct FaultBrokerInner {
     accept_then_timeout_exit_count: usize,
     /// If > 0, next N exit submissions fail with 503 Unavailable WITHOUT accepting the order.
     transient_503_exit_count: usize,
+    list_positions_ok_before_fail: usize,
+    transient_list_positions_error_count: usize,
+    transient_replace_error_count: usize,
+    non_atomic_cancel_then_fail_replace_count: usize,
+    non_atomic_pending_cancel_then_fail_replace_count: usize,
+    record_rejected_replace_count: usize,
+    fill_replacement_and_cancel_old_then_fail_count: usize,
     seq: u64,
 }
 
@@ -112,6 +119,52 @@ impl FaultInjectingBroker {
         self.inner.lock().await.transient_503_exit_count = n;
     }
 
+    async fn set_transient_list_positions_error_after_ok(
+        &self,
+        ok_calls: usize,
+        fail_calls: usize,
+    ) {
+        let mut st = self.inner.lock().await;
+        st.list_positions_ok_before_fail = ok_calls;
+        st.transient_list_positions_error_count = fail_calls;
+    }
+
+    async fn set_transient_replace_error_count(&self, n: usize) {
+        self.inner.lock().await.transient_replace_error_count = n;
+    }
+
+    async fn set_non_atomic_cancel_then_fail_replace_count(&self, n: usize) {
+        self.inner
+            .lock()
+            .await
+            .non_atomic_cancel_then_fail_replace_count = n;
+    }
+
+    async fn set_non_atomic_pending_cancel_then_fail_replace_count(&self, n: usize) {
+        self.inner
+            .lock()
+            .await
+            .non_atomic_pending_cancel_then_fail_replace_count = n;
+    }
+
+    async fn set_record_rejected_replace_count(&self, n: usize) {
+        self.inner.lock().await.record_rejected_replace_count = n;
+    }
+
+    async fn set_fill_replacement_and_cancel_old_then_fail_count(&self, n: usize) {
+        self.inner
+            .lock()
+            .await
+            .fill_replacement_and_cancel_old_then_fail_count = n;
+    }
+
+    async fn set_order_raw_status(&self, order_id: &str, raw_status: &str) {
+        let mut st = self.inner.lock().await;
+        if let Some(ord) = st.orders.iter_mut().find(|o| o.id == order_id) {
+            ord.raw_status = raw_status.to_string();
+        }
+    }
+
     async fn seed_position(&self, symbol: &str, asset_class: AssetClass, qty: i64, price: &str) {
         let canon = canonicalize_symbol(symbol);
         let q = FixedDecimal::from_i64(qty).unwrap();
@@ -148,7 +201,12 @@ impl FaultInjectingBroker {
         }
     }
 
-    async fn simulate_partial_or_full_fill(&self, order_id: &str, delta_qty: i64, fill_price: &str) {
+    async fn simulate_partial_or_full_fill(
+        &self,
+        order_id: &str,
+        delta_qty: i64,
+        fill_price: &str,
+    ) {
         let mut st = self.inner.lock().await;
         let delta = FixedDecimal::from_i64(delta_qty).unwrap();
         let px = FixedDecimal::from_str_exact(fill_price).unwrap();
@@ -183,23 +241,31 @@ impl FaultInjectingBroker {
         } else {
             FixedDecimal::ONE
         };
-        let entry = st.positions.entry(symbol.clone()).or_insert_with(|| Position {
-            symbol: symbol.clone(),
-            broker_symbol: broker_symbol.clone(),
-            asset_class: asset_class.clone(),
-            qty: FixedDecimal::ZERO,
-            avg_entry_price: px,
-            current_price: px,
-            market_value: FixedDecimal::ZERO,
-            unrealized_pl: FixedDecimal::ZERO,
-            cost_basis: Some(FixedDecimal::ZERO),
-        });
+        let entry = st
+            .positions
+            .entry(symbol.clone())
+            .or_insert_with(|| Position {
+                symbol: symbol.clone(),
+                broker_symbol: broker_symbol.clone(),
+                asset_class: asset_class.clone(),
+                qty: FixedDecimal::ZERO,
+                avg_entry_price: px,
+                current_price: px,
+                market_value: FixedDecimal::ZERO,
+                unrealized_pl: FixedDecimal::ZERO,
+                cost_basis: Some(FixedDecimal::ZERO),
+            });
         entry.qty = match side {
             OrderSide::Buy => entry.qty.checked_add(delta).unwrap(),
             OrderSide::Sell => entry.qty.checked_sub(delta).unwrap(),
         };
         entry.current_price = px;
-        entry.market_value = entry.qty.checked_mul(px).unwrap().checked_mul(mult).unwrap();
+        entry.market_value = entry
+            .qty
+            .checked_mul(px)
+            .unwrap()
+            .checked_mul(mult)
+            .unwrap();
         if entry.qty.is_zero() {
             st.positions.remove(&symbol);
         }
@@ -315,13 +381,26 @@ impl BrokerPlugin for FaultInjectingBroker {
     }
 
     async fn list_positions(&self) -> Result<Vec<Position>, GatewayError> {
-        Ok(self.inner.lock().await.positions.values().cloned().collect())
+        let mut st = self.inner.lock().await;
+        if st.list_positions_ok_before_fail > 0 {
+            st.list_positions_ok_before_fail -= 1;
+        } else if st.transient_list_positions_error_count > 0 {
+            st.transient_list_positions_error_count -= 1;
+            return Err(GatewayError::Unavailable(
+                "HTTP 503 transient positions fetch failure".to_string(),
+            ));
+        }
+        Ok(st.positions.values().cloned().collect())
     }
 
     async fn list_orders(&self, filter: &OrderFilter) -> Result<Vec<Order>, GatewayError> {
         let st = self.inner.lock().await;
         let status = filter.status.as_deref().unwrap_or("all");
-        let syms: Vec<String> = filter.symbols.iter().map(|s| canonicalize_symbol(s)).collect();
+        let syms: Vec<String> = filter
+            .symbols
+            .iter()
+            .map(|s| canonicalize_symbol(s))
+            .collect();
         let out: Vec<Order> = st
             .orders
             .iter()
@@ -457,7 +536,97 @@ impl BrokerPlugin for FaultInjectingBroker {
         request: &ReplaceOrderRequest,
     ) -> Result<Order, GatewayError> {
         let mut st = self.inner.lock().await;
-        st.replaced_requests.push((order_id.to_string(), request.clone()));
+        st.replaced_requests
+            .push((order_id.to_string(), request.clone()));
+        if st.transient_replace_error_count > 0 {
+            st.transient_replace_error_count -= 1;
+            return Err(GatewayError::Unavailable(
+                "HTTP 503 transient replace_order failure".to_string(),
+            ));
+        }
+        if st.non_atomic_cancel_then_fail_replace_count > 0 {
+            st.non_atomic_cancel_then_fail_replace_count -= 1;
+            if let Some(old) = st.orders.iter_mut().find(|o| o.id == order_id) {
+                old.status = OrderStatus::Canceled;
+                old.raw_status = "canceled".to_string();
+            }
+            return Err(GatewayError::Unavailable(
+                "non-atomic replace canceled old order then failed submit".to_string(),
+            ));
+        }
+        if st.non_atomic_pending_cancel_then_fail_replace_count > 0 {
+            st.non_atomic_pending_cancel_then_fail_replace_count -= 1;
+            if let Some(old) = st.orders.iter_mut().find(|o| o.id == order_id) {
+                old.status = OrderStatus::Submitted;
+                old.raw_status = "pending_cancel".to_string();
+            }
+            return Err(GatewayError::Unavailable(
+                "non-atomic replace left old order pending_cancel then failed submit".to_string(),
+            ));
+        }
+        if st.record_rejected_replace_count > 0 {
+            st.record_rejected_replace_count -= 1;
+            st.seq += 1;
+            let rej_id = format!("fb-ord-{}", st.seq);
+            let mut rej = st
+                .orders
+                .iter()
+                .find(|o| o.id == order_id)
+                .cloned()
+                .ok_or_else(|| GatewayError::NotFound(format!("order {order_id} not found")))?;
+            rej.id = rej_id;
+            rej.status = OrderStatus::Rejected;
+            rej.raw_status = "rejected".to_string();
+            if let Some(ref cid) = request.client_order_id {
+                rej.client_order_id = cid.clone();
+            }
+            st.orders.push(rej);
+            return Err(GatewayError::Validation(
+                "broker rejected replacement order".to_string(),
+            ));
+        }
+        if st.fill_replacement_and_cancel_old_then_fail_count > 0 {
+            st.fill_replacement_and_cancel_old_then_fail_count -= 1;
+            st.seq += 1;
+            let fill_id = format!("fb-ord-{}", st.seq);
+            let mut filled = {
+                let old = st
+                    .orders
+                    .iter_mut()
+                    .find(|o| o.id == order_id)
+                    .ok_or_else(|| GatewayError::NotFound(format!("order {order_id} not found")))?;
+                old.status = OrderStatus::Canceled;
+                old.raw_status = "replaced".to_string();
+                old.clone()
+            };
+            filled.id = fill_id;
+            filled.status = OrderStatus::Filled;
+            filled.raw_status = "filled".to_string();
+            filled.filled_qty = filled.qty.unwrap_or(FixedDecimal::ZERO);
+            if let Some(lp) = request.effective_limit_price() {
+                filled.limit_price = Some(lp);
+            }
+            if let Some(ref cid) = request.client_order_id {
+                filled.client_order_id = cid.clone();
+            }
+            let filled_sym = filled.symbol.clone();
+            let deduct = filled.filled_qty;
+            if deduct.is_positive() {
+                let remove_pos = if let Some(pos) = st.positions.get_mut(&filled_sym) {
+                    pos.qty = pos.qty.checked_sub(deduct).unwrap_or(FixedDecimal::ZERO);
+                    !pos.qty.is_positive()
+                } else {
+                    false
+                };
+                if remove_pos {
+                    st.positions.remove(&filled_sym);
+                }
+            }
+            st.orders.push(filled);
+            return Err(GatewayError::Unavailable(
+                "ambiguous timeout after replacement filled".to_string(),
+            ));
+        }
         st.seq += 1;
         let new_id = format!("fb-ord-{}", st.seq);
         let mut replacement = {
@@ -579,7 +748,11 @@ async fn scenario_1_container_restart_write_ahead_recovers_option_exit_without_d
     let _ = poll_plugin_once(&state2, &plugin).await;
 
     let exits = broker.exit_orders().await;
-    assert_eq!(exits.len(), 1, "must arm exactly one option SELL_TO_CLOSE exit on restart");
+    assert_eq!(
+        exits.len(),
+        1,
+        "must arm exactly one option SELL_TO_CLOSE exit on restart"
+    );
     assert_eq!(exits[0].order_type, OrderType::Limit);
     assert_eq!(exits[0].order_class, OrderClass::Simple);
     assert_eq!(exits[0].time_in_force, TimeInForce::Day);
@@ -588,7 +761,10 @@ async fn scenario_1_container_restart_write_ahead_recovers_option_exit_without_d
         exits[0].limit_price,
         Some(FixedDecimal::from_str_exact("6.50").unwrap())
     );
-    assert_eq!(exits[0].position_intent, Some(gateway_core::PositionIntent::SellToClose));
+    assert_eq!(
+        exits[0].position_intent,
+        Some(gateway_core::PositionIntent::SellToClose)
+    );
 
     // Reconcile again -> ZERO duplicates!
     reconcile_exit_plans_for_plugin(&state2, &plugin).await;
@@ -758,7 +934,10 @@ async fn scenario_4_partial_fills_upsize_single_exit_clamped_to_live_position() 
         .filter(|o| !o.status.is_terminal())
         .collect();
     assert_eq!(active_exits_1.len(), 1);
-    assert_eq!(active_exits_1[0].qty, Some(FixedDecimal::from_i64(3).unwrap()));
+    assert_eq!(
+        active_exits_1[0].qty,
+        Some(FixedDecimal::from_i64(3).unwrap())
+    );
     assert_eq!(
         state.exit_plans.lock().await.list_all()[0].status,
         GatewayExitPlanStatus::PartiallyArmed
@@ -1048,7 +1227,11 @@ async fn scenario_7_software_oco_stop_respects_extended_hours_and_closed_session
     reconcile_exit_plans_for_plugin(&state, &plugin).await;
 
     let exits = broker.exit_orders().await;
-    assert_eq!(exits.len(), 2, "software stop should cancel TP and submit protective stop");
+    assert_eq!(
+        exits.len(),
+        2,
+        "software stop should cancel TP and submit protective stop"
+    );
     assert_eq!(exits[0].status, OrderStatus::Canceled);
     let stop_wire = broker
         .submitted_wire_requests()
@@ -1068,4 +1251,1344 @@ async fn scenario_7_software_oco_stop_respects_extended_hours_and_closed_session
         stop_wire.limit_price,
         Some(FixedDecimal::from_str_exact("189.00").unwrap())
     );
+}
+
+#[tokio::test]
+async fn scenario_8_software_oco_resting_stop_never_cancels_or_resubmits_on_subsequent_polls() {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-sw-oco-loop")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("alpaca", true, true);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "2",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "sw-oco-opt-loop-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 2, "4.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+    assert_eq!(broker.exit_orders().await.len(), 1);
+
+    // Breach stop loss -> Poll 1 cancels TP and submits Limit `exit_sl_*` for option.
+    broker
+        .set_live_position_price("NVDA261218C00150000", "2.20")
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let exits_p1 = broker.exit_orders().await;
+    assert_eq!(exits_p1.len(), 2);
+    assert_eq!(exits_p1[0].status, OrderStatus::Canceled);
+    assert_eq!(exits_p1[1].status, OrderStatus::Submitted);
+    assert!(exits_p1[1].client_order_id.starts_with("exit_sl_"));
+    assert_eq!(exits_p1[1].order_type, OrderType::Limit);
+    let wire_count_after_p1 = broker.submitted_wire_requests().await.len();
+
+    // Price continues falling while `exit_sl_*` rests unfilled -> Poll 2 & Poll 3 MUST NOT cancel or resubmit!
+    broker
+        .set_live_position_price("NVDA261218C00150000", "1.80")
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let exits_p3 = broker.exit_orders().await;
+    assert_eq!(
+        exits_p3.len(),
+        2,
+        "must not re-submit exit_sl_* across consecutive polls"
+    );
+    assert_eq!(exits_p3[1].id, exits_p1[1].id);
+    assert_eq!(exits_p3[1].status, OrderStatus::Submitted);
+    assert_eq!(
+        broker.submitted_wire_requests().await.len(),
+        wire_count_after_p1
+    );
+    assert!(
+        broker.inner.lock().await.replaced_requests.is_empty(),
+        "must suppress downward mark-reprice during 30s cooldown"
+    );
+
+    // Once >= 30s cooldown has elapsed, downward mark (`1.80` < resting `2.20`) reprices ONCE via replace_order.
+    {
+        let mut store = state.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.last_stop_reprice_at_utc =
+            Some((Utc::now() - chrono::Duration::seconds(35)).to_rfc3339());
+        store.upsert(plan).unwrap();
+    }
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    {
+        let inner = broker.inner.lock().await;
+        assert_eq!(inner.replaced_requests.len(), 1);
+        assert_eq!(
+            inner.replaced_requests[0].1.limit_price,
+            Some(FixedDecimal::from_str_exact("1.80").unwrap())
+        );
+    }
+    let exits_p4 = broker.exit_orders().await;
+    assert_eq!(exits_p4.len(), 3);
+    assert_eq!(exits_p4[1].status, OrderStatus::Canceled);
+    assert_eq!(exits_p4[2].status, OrderStatus::Submitted);
+    assert_eq!(
+        exits_p4[2].limit_price,
+        Some(FixedDecimal::from_str_exact("1.80").unwrap())
+    );
+    assert!(exits_p4[2].client_order_id.starts_with("exit_sl_"));
+
+    // Immediate subsequent poll (< 30s) must not trigger another replace_order.
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert_eq!(broker.inner.lock().await.replaced_requests.len(), 1);
+
+    // Legacy self-heal check: even if `software_stop_triggered` was false in persisted JSON,
+    // an active `exit_sl_*` order must not loop and must heal `software_stop_triggered = true`.
+    {
+        let mut store = state.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        assert!(plan.software_stop_triggered);
+        plan.software_stop_triggered = false;
+        store.upsert(plan).unwrap();
+    }
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert_eq!(broker.exit_orders().await.len(), 3);
+    assert_eq!(broker.exit_orders().await[2].status, OrderStatus::Submitted);
+    let healed = state
+        .exit_plans
+        .lock()
+        .await
+        .list_all()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(healed.software_stop_triggered);
+}
+
+#[tokio::test]
+async fn scenario_9_software_oco_equity_rth_without_limit_price_uses_market_order() {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-sw-oco-mkt")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("robinhood", false, false);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "AAPL",
+            "asset_class": "us_equity",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "5",
+            "limit_price": "200.00",
+            "reference_price": "200.00",
+            "take_profit": { "limit_price": "220.00" },
+            "stop_loss": { "stop_price": "190.00" },
+            "client_order_id": "sw-oco-eq-mkt-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 5, "200.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+    assert_eq!(broker.exit_orders().await.len(), 1);
+
+    broker.set_live_position_price("AAPL", "188.00").await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let exits = broker.exit_orders().await;
+    assert_eq!(exits.len(), 2);
+    assert_eq!(exits[0].status, OrderStatus::Canceled);
+    let stop_wire = broker.submitted_wire_requests().await.pop().unwrap();
+    assert_eq!(stop_wire.order_type, OrderType::Market);
+    assert!(stop_wire.limit_price.is_none());
+    assert!(!stop_wire.extended_hours);
+
+    // Poll again -> zero duplicate cancels or submits.
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert_eq!(broker.exit_orders().await.len(), 2);
+}
+
+#[tokio::test]
+async fn scenario_10_non_bracket_short_simple_entry_fails_closed_under_require_bracket_on_entry() {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-short-bracket-gate")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("robinhood", false, false);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    assert!(state.current_risk_policy().require_bracket_on_entry);
+    // Even with a registered fill callback (`has_callbacks() == true`), short Simple entries
+    // MUST still fail closed under `require_bracket_on_entry`.
+    state
+        .fill_callbacks
+        .register("http://127.0.0.1:18080/cb")
+        .unwrap();
+    assert!(state.fill_callbacks.has_callbacks());
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "AAPL",
+            "asset_class": "us_equity",
+            "side": "sell",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "5",
+            "limit_price": "200.00",
+            "reference_price": "200.00",
+            "position_intent": "sell_to_open",
+            "take_profit": { "limit_price": "180.00" },
+            "stop_loss": { "stop_price": "210.00" },
+            "client_order_id": "short-simple-blocked-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("require_bracket_on_entry"),
+        "expected require_bracket_on_entry rejection, got: {body}"
+    );
+    assert!(broker.submitted_wire_requests().await.is_empty());
+    assert!(state.exit_plans.lock().await.list_all().is_empty());
+}
+
+#[tokio::test]
+async fn scenario_11_software_oco_list_positions_error_after_tp_cancel_recovers_with_exit_sl() {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-sw-oco-poserr")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("alpaca", true, true);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "2",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "sw-oco-poserr-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 2, "4.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+    assert_eq!(broker.exit_orders().await.len(), 1);
+    assert!(broker.exit_orders().await[0]
+        .client_order_id
+        .starts_with("exit_tp_"));
+
+    // Breach SL, and fail the second `list_positions` call (right after TP cancel + terminal verify).
+    broker
+        .set_live_position_price("NVDA261218C00150000", "2.20")
+        .await;
+    broker
+        .set_transient_list_positions_error_after_ok(1, 1)
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let plan_after_err = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_after_err.status, GatewayExitPlanStatus::RetryPending);
+    assert!(plan_after_err.software_stop_triggered);
+    assert!(plan_after_err.primary_exit_order_id.is_none());
+    assert_eq!(broker.exit_orders().await.len(), 1);
+    assert_eq!(broker.exit_orders().await[0].status, OrderStatus::Canceled);
+
+    // Wait out short backoff, then Poll 2 must submit `exit_sl_*` (never Canceled / never TP).
+    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let exits = broker.exit_orders().await;
+    assert_eq!(exits.len(), 2);
+    assert!(exits[1].client_order_id.starts_with("exit_sl_"));
+    assert_eq!(exits[1].order_type, OrderType::Limit);
+    assert_eq!(exits[1].status, OrderStatus::Submitted);
+    let plan_recovered = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_recovered.status, GatewayExitPlanStatus::Armed);
+    assert!(plan_recovered.software_stop_triggered);
+}
+
+#[tokio::test]
+async fn scenario_12_software_oco_extended_hours_503_retry_preserves_extended_hours_limit() {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-sw-oco-ext503")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("robinhood", false, false);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "AAPL",
+            "asset_class": "us_equity",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "5",
+            "limit_price": "200.00",
+            "reference_price": "200.00",
+            "take_profit": { "limit_price": "220.00" },
+            "stop_loss": { "stop_price": "190.00" },
+            "client_order_id": "sw-oco-ext-503-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 5, "200.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+    assert_eq!(broker.exit_orders().await.len(), 1);
+
+    // Move clock to post-market extended hours, breach stop, and fail first stop submit with 503.
+    broker
+        .set_clock(MarketClock {
+            timestamp_utc: Utc::now().to_rfc3339(),
+            is_open: false,
+            next_open_utc: "2026-12-09T14:30:00Z".to_string(),
+            next_close_utc: "2026-12-08T21:00:00Z".to_string(),
+            session_phase: "post".to_string(),
+            can_trade_equities: true,
+            can_trade_options: false,
+            is_extended_hours: true,
+            schedule_mode: "23_5".to_string(),
+        })
+        .await;
+    broker.set_live_position_price("AAPL", "188.00").await;
+    broker.set_transient_503_exit_count(1).await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let plan_retry = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_retry.status, GatewayExitPlanStatus::RetryPending);
+    assert!(plan_retry.software_stop_triggered);
+    assert_eq!(broker.exit_orders().await.len(), 1);
+    assert_eq!(broker.exit_orders().await[0].status, OrderStatus::Canceled);
+
+    // Retry after backoff -> Step 8 must preserve `Limit` + `extended_hours: true`, never `Market`.
+    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let exits = broker.exit_orders().await;
+    assert_eq!(exits.len(), 2);
+    assert!(exits[1].client_order_id.starts_with("exit_sl_"));
+    assert_eq!(exits[1].order_type, OrderType::Limit);
+    assert_eq!(
+        exits[1].limit_price,
+        Some(FixedDecimal::from_str_exact("188.00").unwrap())
+    );
+    assert!(exits[1].extended_hours);
+}
+
+#[tokio::test]
+async fn scenario_13_software_oco_day_expiry_rearms_exit_sl_not_tp() {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-sw-oco-dayexp")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("alpaca", true, true);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "2",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "sw-oco-dayexp-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 2, "4.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+    broker
+        .set_live_position_price("NVDA261218C00150000", "2.20")
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let exits_before_exp = broker.exit_orders().await;
+    assert_eq!(exits_before_exp.len(), 2);
+    let sl_id = exits_before_exp[1].id.clone();
+    assert!(exits_before_exp[1].client_order_id.starts_with("exit_sl_"));
+
+    // Simulate DAY expiration of the protective `exit_sl_*` order.
+    broker.expire_order(&sl_id).await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let exits_after_exp = broker.exit_orders().await;
+    assert_eq!(exits_after_exp.len(), 3);
+    assert!(
+        exits_after_exp[2].client_order_id.starts_with("exit_sl_"),
+        "DAY expiry re-arm must re-submit exit_sl_*, got {}",
+        exits_after_exp[2].client_order_id
+    );
+    assert_ne!(
+        exits_after_exp[2].client_order_id,
+        exits_before_exp[1].client_order_id
+    );
+    assert_eq!(exits_after_exp[2].order_type, OrderType::Limit);
+}
+
+#[tokio::test]
+async fn scenario_14_software_oco_option_zero_mark_defers_retry_pending_without_blind_market() {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-sw-oco-zeromark")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("alpaca", true, true);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "2",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "sw-oco-zeromark-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 2, "4.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+
+    // Trigger stop with a transient 503 on submit so Step 8 handles the re-arm.
+    broker
+        .set_live_position_price("NVDA261218C00150000", "2.20")
+        .await;
+    broker.set_transient_503_exit_count(1).await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    let plan1 = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan1.status, GatewayExitPlanStatus::RetryPending);
+    assert!(plan1.software_stop_triggered);
+
+    // Zero out live mark before Poll 2 -> option stop MUST NOT submit blind Market; defers RetryPending.
+    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+    broker
+        .set_live_position_price("NVDA261218C00150000", "0.00")
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    let plan2 = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan2.status, GatewayExitPlanStatus::RetryPending);
+    assert_eq!(plan2.retry_count, 2);
+    assert_eq!(broker.exit_orders().await.len(), 1);
+    assert!(!broker
+        .submitted_wire_requests()
+        .await
+        .iter()
+        .any(|r| r.order_type == OrderType::Market));
+
+    // Restore valid positive mark -> Poll 3 submits Limit `exit_sl_*` cleanly.
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    broker
+        .set_live_position_price("NVDA261218C00150000", "1.90")
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    let exits = broker.exit_orders().await;
+    assert_eq!(exits.len(), 2);
+    assert!(exits[1].client_order_id.starts_with("exit_sl_"));
+    assert_eq!(exits[1].order_type, OrderType::Limit);
+    assert_eq!(
+        exits[1].limit_price,
+        Some(FixedDecimal::from_str_exact("1.90").unwrap())
+    );
+}
+
+#[tokio::test]
+async fn scenario_15_software_oco_closed_session_defers_downward_reprice() {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-sw-oco-closed-reprice")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("alpaca", true, true);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "2",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "sw-oco-closed-reprice-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 2, "4.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+    broker
+        .set_live_position_price("NVDA261218C00150000", "2.20")
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert_eq!(broker.exit_orders().await.len(), 2);
+
+    // Cooldown elapsed and mark dropped, but options market is closed -> MUST NOT call replace_order.
+    {
+        let mut store = state.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.last_stop_reprice_at_utc =
+            Some((Utc::now() - chrono::Duration::seconds(35)).to_rfc3339());
+        store.upsert(plan).unwrap();
+    }
+    broker
+        .set_live_position_price("NVDA261218C00150000", "1.80")
+        .await;
+    broker.set_clock_open(false).await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert!(broker.inner.lock().await.replaced_requests.is_empty());
+    assert_eq!(broker.exit_orders().await.len(), 2);
+
+    // Once market reopens -> reprices downward once cleanly.
+    broker.set_clock_open(true).await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert_eq!(broker.inner.lock().await.replaced_requests.len(), 1);
+    assert_eq!(
+        broker.exit_orders().await.last().unwrap().limit_price,
+        Some(FixedDecimal::from_str_exact("1.80").unwrap())
+    );
+}
+
+#[tokio::test]
+async fn scenario_16_software_oco_replace_error_obeys_30s_cooldown() {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-sw-oco-reprice-err-cd")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("alpaca", true, true);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "2",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "sw-oco-err-cd-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 2, "4.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+    broker
+        .set_live_position_price("NVDA261218C00150000", "2.20")
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    {
+        let mut store = state.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.last_stop_reprice_at_utc =
+            Some((Utc::now() - chrono::Duration::seconds(35)).to_rfc3339());
+        store.upsert(plan).unwrap();
+    }
+    broker
+        .set_live_position_price("NVDA261218C00150000", "1.80")
+        .await;
+    broker.set_transient_replace_error_count(1).await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    assert_eq!(broker.inner.lock().await.replaced_requests.len(), 1);
+    let plan_after_err = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert!(plan_after_err.last_stop_reprice_at_utc.is_some());
+    assert!(
+        plan_after_err.pending_stop_replace_cid.is_none(),
+        "original order stayed open so pending_stop_replace_cid must clear"
+    );
+
+    // Immediate next poll (< 30s) MUST NOT retry replace_order after error.
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert_eq!(broker.inner.lock().await.replaced_requests.len(), 1);
+
+    // Once >= 30s passes, replace_order runs and succeeds.
+    {
+        let mut store = state.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.last_stop_reprice_at_utc =
+            Some((Utc::now() - chrono::Duration::seconds(35)).to_rfc3339());
+        store.upsert(plan).unwrap();
+    }
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert_eq!(broker.inner.lock().await.replaced_requests.len(), 2);
+    let exits = broker.exit_orders().await;
+    assert_eq!(exits.len(), 3);
+    assert_eq!(
+        exits[2].limit_price,
+        Some(FixedDecimal::from_str_exact("1.80").unwrap())
+    );
+}
+
+#[tokio::test]
+async fn scenario_17_software_oco_non_atomic_replace_cancel_then_fail_recovers_in_step8() {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-sw-oco-nonatomic-replace")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("robinhood", false, false);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "AAPL",
+            "asset_class": "us_equity",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "5",
+            "limit_price": "200.00",
+            "reference_price": "200.00",
+            "take_profit": { "limit_price": "220.00" },
+            "stop_loss": { "stop_price": "190.00" },
+            "client_order_id": "sw-oco-nonatomic-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 5, "200.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+
+    // Trigger extended-hours Limit `exit_sl_*` at `188.00`.
+    broker
+        .set_clock(MarketClock {
+            timestamp_utc: Utc::now().to_rfc3339(),
+            is_open: false,
+            next_open_utc: "2026-12-09T14:30:00Z".to_string(),
+            next_close_utc: "2026-12-08T21:00:00Z".to_string(),
+            session_phase: "post".to_string(),
+            can_trade_equities: true,
+            can_trade_options: false,
+            is_extended_hours: true,
+            schedule_mode: "23_5".to_string(),
+        })
+        .await;
+    broker.set_live_position_price("AAPL", "188.00").await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert_eq!(broker.exit_orders().await.len(), 2);
+    assert!(broker.exit_orders().await[1].extended_hours);
+
+    // Mark drops to `185.00`, cooldown expires, and non-atomic replace cancels old `exit_sl_*` then fails submit!
+    {
+        let mut store = state.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.last_stop_reprice_at_utc =
+            Some((Utc::now() - chrono::Duration::seconds(35)).to_rfc3339());
+        store.upsert(plan).unwrap();
+    }
+    broker.set_live_position_price("AAPL", "185.00").await;
+    broker
+        .set_non_atomic_cancel_then_fail_replace_count(1)
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let plan_mid = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_ne!(plan_mid.status, GatewayExitPlanStatus::Canceled);
+    assert!(plan_mid.pending_stop_replace_cid.is_some());
+    assert_eq!(broker.exit_orders().await[1].status, OrderStatus::Canceled);
+
+    // Next poll MUST recover via Step 8 and arm a fresh `exit_sl_*` instead of marking Canceled!
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    let plan_done = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_done.status, GatewayExitPlanStatus::Armed);
+    assert!(plan_done.pending_stop_replace_cid.is_none());
+    let exits = broker.exit_orders().await;
+    assert_eq!(exits.len(), 3);
+    assert!(exits[2].client_order_id.starts_with("exit_sl_"));
+    assert_eq!(exits[2].order_type, OrderType::Limit);
+    assert_eq!(
+        exits[2].limit_price,
+        Some(FixedDecimal::from_str_exact("185.00").unwrap())
+    );
+    assert!(exits[2].extended_hours);
+}
+
+#[tokio::test]
+async fn scenario_18_software_oco_inflight_pending_cancel_tp_skips_reprice_and_preserves_retry_pending(
+) {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-sw-oco-pending-cancel-tp")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("alpaca", true, true);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "2",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "sw-oco-pendcancel-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 2, "4.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+    let tp_id = broker.exit_orders().await[0].id.clone();
+
+    // Simulate interrupted TP cancel where `wait_for_order_terminal` timed out:
+    // broker still sees `exit_tp_*` as non-terminal (`pending_cancel`), while plan is RetryPending
+    // with `software_stop_triggered = true` and mark < TP limit.
+    broker.set_order_raw_status(&tp_id, "pending_cancel").await;
+    broker
+        .set_live_position_price("NVDA261218C00150000", "2.20")
+        .await;
+    {
+        let mut store = state.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.software_stop_triggered = true;
+        plan.status = GatewayExitPlanStatus::RetryPending;
+        plan.retry_count = 1;
+        plan.next_retry_at_utc = None;
+        plan.last_error = Some("wait_for_order_terminal timed out".to_string());
+        store.upsert(plan).unwrap();
+    }
+
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert!(
+        broker.inner.lock().await.replaced_requests.is_empty(),
+        "must never call replace_order on in-flight pending_cancel exit_tp_*"
+    );
+    let exits = broker.exit_orders().await;
+    assert_eq!(exits.len(), 1);
+    assert_eq!(
+        exits[0].limit_price,
+        Some(FixedDecimal::from_str_exact("6.50").unwrap())
+    );
+    let plan_after = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_after.status, GatewayExitPlanStatus::RetryPending);
+    assert_eq!(plan_after.retry_count, 1);
+}
+
+#[tokio::test]
+async fn scenario_19_pending_cancel_nonatomic_replace_preserves_recovery_cid_until_canceled() {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-sw-oco-pendcancel-replace")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("robinhood", false, false);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "AAPL",
+            "asset_class": "us_equity",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "5",
+            "limit_price": "200.00",
+            "reference_price": "200.00",
+            "take_profit": { "limit_price": "220.00" },
+            "stop_loss": { "stop_price": "190.00" },
+            "client_order_id": "sw-oco-pendcancel-rep-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 5, "200.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+
+    broker
+        .set_clock(MarketClock {
+            timestamp_utc: Utc::now().to_rfc3339(),
+            is_open: false,
+            next_open_utc: "2026-12-09T14:30:00Z".to_string(),
+            next_close_utc: "2026-12-08T21:00:00Z".to_string(),
+            session_phase: "post".to_string(),
+            can_trade_equities: true,
+            can_trade_options: false,
+            is_extended_hours: true,
+            schedule_mode: "23_5".to_string(),
+        })
+        .await;
+    broker.set_live_position_price("AAPL", "188.00").await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    let sl_id = broker.exit_orders().await[1].id.clone();
+
+    {
+        let mut store = state.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.last_stop_reprice_at_utc =
+            Some((Utc::now() - chrono::Duration::seconds(35)).to_rfc3339());
+        store.upsert(plan).unwrap();
+    }
+    broker.set_live_position_price("AAPL", "185.00").await;
+    broker
+        .set_non_atomic_pending_cancel_then_fail_replace_count(1)
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let plan_after_err = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert!(
+        plan_after_err.pending_stop_replace_cid.is_some(),
+        "pending_stop_replace_cid must stay retained while original order is pending_cancel"
+    );
+
+    // Poll while still `pending_cancel` -> MUST NOT wipe `pending_stop_replace_cid` or re-replace!
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    let plan_still_pending = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert!(plan_still_pending.pending_stop_replace_cid.is_some());
+    assert_eq!(broker.inner.lock().await.replaced_requests.len(), 1);
+
+    // Once `old` finally settles to `Canceled`, next poll MUST recover in Step 8 instead of Canceled!
+    broker.cancel_order(&sl_id).await.unwrap();
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    let plan_recovered = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_recovered.status, GatewayExitPlanStatus::Armed);
+    assert!(plan_recovered.pending_stop_replace_cid.is_none());
+    let exits = broker.exit_orders().await;
+    assert_eq!(exits.len(), 3);
+    assert!(exits[2].client_order_id.starts_with("exit_sl_"));
+    assert_eq!(
+        exits[2].limit_price,
+        Some(FixedDecimal::from_str_exact("185.00").unwrap())
+    );
+}
+
+#[tokio::test]
+async fn scenario_20_rejected_replace_clears_cid_advances_revision_and_allows_later_user_cancel() {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-sw-oco-rej-replace")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("alpaca", true, true);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "2",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "sw-oco-rej-rep-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 2, "4.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+    broker
+        .set_live_position_price("NVDA261218C00150000", "2.20")
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    let sl_id = broker.exit_orders().await[1].id.clone();
+
+    {
+        let mut store = state.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.last_stop_reprice_at_utc =
+            Some((Utc::now() - chrono::Duration::seconds(35)).to_rfc3339());
+        store.upsert(plan).unwrap();
+    }
+    let rev_before = state.exit_plans.lock().await.list_all()[0].exit_revision;
+    broker
+        .set_live_position_price("NVDA261218C00150000", "1.80")
+        .await;
+    broker.set_record_rejected_replace_count(1).await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    let plan_after_rej = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert!(plan_after_rej.pending_stop_replace_cid.is_none());
+    assert!(
+        plan_after_rej.exit_revision > rev_before,
+        "broker-rejected replace must advance exit_revision so next reprice uses a fresh CID"
+    );
+
+    // Next reprice after 30s uses a distinct client_order_id and succeeds cleanly.
+    {
+        let mut store = state.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.last_stop_reprice_at_utc =
+            Some((Utc::now() - chrono::Duration::seconds(35)).to_rfc3339());
+        store.upsert(plan).unwrap();
+    }
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    let rep_reqs = broker.inner.lock().await.replaced_requests.clone();
+    assert_eq!(rep_reqs.len(), 2);
+    assert_ne!(rep_reqs[0].1.client_order_id, rep_reqs[1].1.client_order_id);
+
+    // If the user later cancels the resting order directly at the broker, it stays Canceled cleanly.
+    let active_sl_id = broker
+        .exit_orders()
+        .await
+        .into_iter()
+        .find(|o| !o.status.is_terminal())
+        .unwrap()
+        .id;
+    broker.cancel_order(&active_sl_id).await.unwrap();
+    let _ = sl_id;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert_eq!(
+        state.exit_plans.lock().await.list_all()[0].status,
+        GatewayExitPlanStatus::Canceled
+    );
+}
+
+#[tokio::test]
+async fn scenario_21_filled_stop_replacement_with_remaining_live_qty_rearms_instead_of_completed() {
+    let dir = tempfile::Builder::new()
+        .prefix("tg-sw-oco-filled-rep-rem")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker = FaultInjectingBroker::new("alpaca", true, true);
+    let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
+    let plugin: Arc<dyn BrokerPlugin> = broker.clone();
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "5",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "sw-oco-fillrep-rem-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let entry_id = resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Entry partially fills 2 of 5 contracts; TP and then software stop are armed for 2.
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 2, "4.00")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+    broker
+        .set_live_position_price("NVDA261218C00150000", "2.20")
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    // Trigger downward reprice whose replacement (`filled_qty = 2`) fills while entry still open
+    // and remaining 3 entry shares also arrive (`live_qty = 3 > rep.filled_qty = 2`)!
+    {
+        let mut store = state.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.last_stop_reprice_at_utc =
+            Some((Utc::now() - chrono::Duration::seconds(35)).to_rfc3339());
+        store.upsert(plan).unwrap();
+    }
+    broker
+        .set_live_position_price("NVDA261218C00150000", "1.80")
+        .await;
+    broker
+        .set_fill_replacement_and_cancel_old_then_fail_count(1)
+        .await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+
+    // Simulate remaining 3 contracts filling on entry before next reconciliation poll.
+    broker
+        .simulate_partial_or_full_fill(&entry_id, 3, "4.00")
+        .await;
+    broker
+        .set_live_position_price("NVDA261218C00150000", "1.80")
+        .await;
+    let _ = poll_plugin_once(&state, &plugin).await;
+
+    let plan_after = state.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_ne!(
+        plan_after.status,
+        GatewayExitPlanStatus::Completed,
+        "must NOT mark Completed while live_qty > rep.filled_qty"
+    );
+    assert_eq!(plan_after.status, GatewayExitPlanStatus::Armed);
+    let active_sl = broker
+        .exit_orders()
+        .await
+        .into_iter()
+        .find(|o| !o.status.is_terminal())
+        .expect("uncovered remainder must be re-armed");
+    assert!(active_sl.client_order_id.starts_with("exit_sl_"));
+    assert_eq!(active_sl.qty, Some(FixedDecimal::from_i64(3).unwrap()));
+}
+
+#[tokio::test]
+async fn scenario_22_filled_stop_replacement_small_live_qty_and_stale_position_defer_safely() {
+    // Part (i): BUY 3, partial 2 -> stop replacement fills 2 while returning error -> remaining 1 fills
+    // (`0 < live_qty (1) <= rep.filled_qty (2)` and `!entry_still_open`) -> defers 1 poll then re-arms qty=1!
+    let dir1 = tempfile::Builder::new()
+        .prefix("tg-sw-oco-fillrep-small")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker1 = FaultInjectingBroker::new("alpaca", true, true);
+    let (base1, state1) = start_gateway(dir1.path().to_path_buf(), broker1.clone()).await;
+    let plugin1: Arc<dyn BrokerPlugin> = broker1.clone();
+
+    let http = reqwest::Client::new();
+    let resp1 = http
+        .post(format!("{base1}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "3",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "sw-oco-fillrep-small-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::CREATED);
+    let entry_id1 = resp1.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker1
+        .simulate_partial_or_full_fill(&entry_id1, 2, "4.00")
+        .await;
+    let _ = poll_plugin_once(&state1, &plugin1).await;
+    broker1
+        .set_live_position_price("NVDA261218C00150000", "2.20")
+        .await;
+    reconcile_exit_plans_for_plugin(&state1, &plugin1).await;
+
+    {
+        let mut store = state1.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.last_stop_reprice_at_utc =
+            Some((Utc::now() - chrono::Duration::seconds(35)).to_rfc3339());
+        store.upsert(plan).unwrap();
+    }
+    broker1
+        .set_live_position_price("NVDA261218C00150000", "1.80")
+        .await;
+    broker1
+        .set_fill_replacement_and_cancel_old_then_fail_count(1)
+        .await;
+    reconcile_exit_plans_for_plugin(&state1, &plugin1).await;
+
+    // Remaining 1 entry contract fills (`entry.status == Filled`, `live_qty == 1 <= rep.filled_qty == 2`).
+    broker1
+        .simulate_partial_or_full_fill(&entry_id1, 1, "4.00")
+        .await;
+    broker1
+        .set_live_position_price("NVDA261218C00150000", "1.80")
+        .await;
+    // Run a single reconcile pass (`poll_plugin_once` runs arm_exit_on_fill_event + reconcile back-to-back,
+    // which can race the 15ms test retry delay under CI load); Step 2 refreshes `filled_qty = 3` and `entry == Filled`.
+    {
+        let mut store = state1.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.next_retry_at_utc = None;
+        store.upsert(plan).unwrap();
+    }
+    reconcile_exit_plans_for_plugin(&state1, &plugin1).await;
+    let plan_deferred = state1.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_deferred.status, GatewayExitPlanStatus::RetryPending);
+    assert!(plan_deferred.next_retry_at_utc.is_some());
+    assert!(plan_deferred.pending_stop_replace_cid.is_none());
+    assert!(plan_deferred.software_stop_triggered);
+
+    // Wait past `next_retry_at_utc`, then Poll N+1 must re-arm exact remaining `qty == 1`.
+    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+    reconcile_exit_plans_for_plugin(&state1, &plugin1).await;
+    let plan_rearmed = state1.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_rearmed.status, GatewayExitPlanStatus::Armed);
+    let active_sl = broker1
+        .exit_orders()
+        .await
+        .into_iter()
+        .find(|o| !o.status.is_terminal())
+        .expect("remaining 1 contract must be armed");
+    assert!(active_sl.client_order_id.starts_with("exit_sl_"));
+    assert_eq!(active_sl.qty, Some(FixedDecimal::from_i64(1).unwrap()));
+
+    // Part (ii): Stale position (`live_qty == 2` on Poll N, then drops to `0` on Poll N+1) ->
+    // Poll N defers without oversell; Poll N+1 hits Step 3 `Completed`.
+    let dir2 = tempfile::Builder::new()
+        .prefix("tg-sw-oco-fillrep-stale")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker2 = FaultInjectingBroker::new("alpaca", true, true);
+    let (base2, state2) = start_gateway(dir2.path().to_path_buf(), broker2.clone()).await;
+    let plugin2: Arc<dyn BrokerPlugin> = broker2.clone();
+
+    let resp2 = http
+        .post(format!("{base2}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "2",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "sw-oco-fillrep-stale-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::CREATED);
+    let entry_id2 = resp2.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker2
+        .simulate_partial_or_full_fill(&entry_id2, 2, "4.00")
+        .await;
+    let _ = poll_plugin_once(&state2, &plugin2).await;
+    broker2
+        .set_live_position_price("NVDA261218C00150000", "2.20")
+        .await;
+    reconcile_exit_plans_for_plugin(&state2, &plugin2).await;
+
+    {
+        let mut store = state2.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.last_stop_reprice_at_utc =
+            Some((Utc::now() - chrono::Duration::seconds(35)).to_rfc3339());
+        store.upsert(plan).unwrap();
+    }
+    broker2
+        .set_live_position_price("NVDA261218C00150000", "1.80")
+        .await;
+    broker2
+        .set_fill_replacement_and_cancel_old_then_fail_count(1)
+        .await;
+    reconcile_exit_plans_for_plugin(&state2, &plugin2).await;
+
+    // Simulate stale broker positions snapshot still showing `qty = 2` on Poll N.
+    broker2
+        .seed_position("NVDA261218C00150000", AssetClass::UsOption, 2, "1.80")
+        .await;
+    reconcile_exit_plans_for_plugin(&state2, &plugin2).await;
+    let plan_stale_wait = state2.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_stale_wait.status, GatewayExitPlanStatus::RetryPending);
+    let exit_count_before_settle = broker2.exit_orders().await.len();
+
+    // Position settles to 0 and backoff elapses -> Step 3 marks `Completed` with zero oversell!
+    broker2
+        .set_live_position_qty("NVDA261218C00150000", 0)
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+    reconcile_exit_plans_for_plugin(&state2, &plugin2).await;
+    let plan_settled = state2.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_settled.status, GatewayExitPlanStatus::Completed);
+    assert_eq!(broker2.exit_orders().await.len(), exit_count_before_settle);
 }
