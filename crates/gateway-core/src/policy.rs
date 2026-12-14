@@ -383,6 +383,18 @@ fn canonical_position_net_key(asset_class: &AssetClass, symbol: &str) -> String 
     }
 }
 
+fn oco_group_id(order: &Order) -> Option<&str> {
+    order
+        .parent_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (order.order_class == OrderClass::Oco && !order.id.trim().is_empty())
+                .then_some(order.id.trim())
+        })
+}
+
 /// Tracks remaining held quantities while scanning non-terminal open orders so cumulative
 /// independent closing orders cannot all claim the same underlying position, while sibling
 /// legs sharing a non-empty `parent_order_id` (bracket/OCO exits) do not double-consume it.
@@ -432,12 +444,7 @@ impl OpenOrderNetter {
             OrderSide::Buy => 0u8,
             OrderSide::Sell => 1u8,
         };
-        let parent_key = ord
-            .parent_order_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|pid| (pid.to_string(), sym_key.clone(), side_disc));
+        let parent_key = oco_group_id(ord).map(|pid| (pid.to_string(), sym_key.clone(), side_disc));
         let prev_oco_covered = parent_key
             .as_ref()
             .and_then(|k| self.oco_closed_max.get(k).copied())
@@ -632,11 +639,7 @@ fn sibling_deduped_open_closing_qty(
                 && ord.side == side
                 && canonical_position_net_key(&ord.asset_class, &ord.symbol) == target_key
             {
-                ord.parent_order_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_string)
+                oco_group_id(ord).map(str::to_string)
             } else {
                 None
             }
@@ -669,12 +672,7 @@ fn sibling_deduped_open_closing_qty(
         else {
             continue;
         };
-        if let Some(pid) = ord
-            .parent_order_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
+        if let Some(pid) = oco_group_id(ord) {
             if excluded_parent.as_deref() == Some(pid) {
                 continue;
             }

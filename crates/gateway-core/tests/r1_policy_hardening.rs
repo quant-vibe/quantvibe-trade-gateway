@@ -166,33 +166,28 @@ fn open_closing_qty_dedups_oco_siblings_and_blocks_oversell_short_flip_and_encum
         "150",
         "15000",
     )];
+    let eq_sell = |id: &str, qty: &str, lim: Option<&str>, stp: Option<&str>, cls, par| {
+        make_order(
+            id,
+            "AAPL",
+            AssetClass::UsEquity,
+            OrderSide::Sell,
+            if stp.is_some() {
+                OrderType::Stop
+            } else {
+                OrderType::Limit
+            },
+            cls,
+            qty,
+            lim,
+            stp,
+            Some(PositionIntent::SellToClose),
+            par,
+        )
+    };
     let ind_orders = vec![
-        make_order(
-            "sell-1",
-            "AAPL",
-            AssetClass::UsEquity,
-            OrderSide::Sell,
-            OrderType::Limit,
-            OrderClass::Simple,
-            "60",
-            Some("160"),
-            None,
-            Some(PositionIntent::SellToClose),
-            None,
-        ),
-        make_order(
-            "sell-2",
-            "AAPL",
-            AssetClass::UsEquity,
-            OrderSide::Sell,
-            OrderType::Limit,
-            OrderClass::Simple,
-            "40",
-            Some("165"),
-            None,
-            Some(PositionIntent::SellToClose),
-            None,
-        ),
+        eq_sell("sell-1", "60", Some("160"), None, OrderClass::Simple, None),
+        eq_sell("sell-2", "40", Some("165"), None, OrderClass::Simple, None),
     ];
     let mut ctx = make_ctx(pos.clone(), ind_orders.clone());
     ctx.kill_switch = KillSwitchState {
@@ -223,30 +218,20 @@ fn open_closing_qty_dedups_oco_siblings_and_blocks_oversell_short_flip_and_encum
     // 2. Paired OCO TP (60) + SL (60) sharing parent_order_id="p-oco" only consume 60 shares:
     //    40 shares remain available for closing!
     let oco_orders = vec![
-        make_order(
+        eq_sell(
             "oco-tp",
-            "AAPL",
-            AssetClass::UsEquity,
-            OrderSide::Sell,
-            OrderType::Limit,
-            OrderClass::Bracket,
             "60",
             Some("170"),
             None,
-            Some(PositionIntent::SellToClose),
+            OrderClass::Bracket,
             Some("p-oco"),
         ),
-        make_order(
+        eq_sell(
             "oco-sl",
-            "AAPL",
-            AssetClass::UsEquity,
-            OrderSide::Sell,
-            OrderType::Stop,
-            OrderClass::Bracket,
             "60",
             None,
             Some("140"),
-            Some(PositionIntent::SellToClose),
+            OrderClass::Bracket,
             Some("p-oco"),
         ),
     ];
