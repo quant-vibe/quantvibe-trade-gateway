@@ -33,7 +33,7 @@ use gateway_core::{
     ApprovalStatus, Asset, AssetClass, FillFilter, GatewayError, HealthStatus, MarketClock, Order,
     OrderFilter, OrderRequest, OrderStatus, PendingApprovalOrder, PolicyContext, PolicyDecision,
     ReplaceOrderRequest, SaveAlertDestinationRequest, SaveCredentialsRequest, TradeAlertKind,
-    UserTradingPreferences, WashSalePolicy,
+    UserTradingPreferences,
 };
 use std::time::{Duration, Instant};
 use gateway_plugin_sdk::{
@@ -502,7 +502,7 @@ async fn submit_order_checked_locked(
     let daily_pnl = state.effective_daily_pnl(&account);
 
     let mut effective_policy = state.current_risk_policy();
-    let wash_sale_cooldowns = if effective_policy.wash_sale_policy != WashSalePolicy::Off {
+    let wash_sale_cooldowns = if effective_policy.wash_sale_policy.surfaces_to_decision() {
         let fills = match plugin
             .list_fills(&FillFilter {
                 symbol: None,
@@ -870,7 +870,7 @@ async fn replace_order_checked(
         replace_policy.require_bracket_on_entry = false;
     }
 
-    let wash_sale_cooldowns = if replace_policy.wash_sale_policy != WashSalePolicy::Off {
+    let wash_sale_cooldowns = if replace_policy.wash_sale_policy.surfaces_to_decision() {
         let fills = match plugin
             .list_fills(&FillFilter {
                 symbol: None,
@@ -2312,20 +2312,27 @@ async fn list_wash_sales(
         Ok(p) => p,
         Err(e) => return error_response(&state, &headers, e),
     };
-    let fills = plugin
-        .list_fills(&FillFilter {
-            symbol: None,
-            limit: Some(500),
-        })
-        .await
-        .unwrap_or_default();
-    let cooldowns = state.active_wash_sale_cooldowns(&fills).await;
     let policy = state.current_risk_policy().wash_sale_policy;
+    let (cooldowns, impact) = if policy.tracks_in_ui() {
+        let fills = plugin
+            .list_fills(&FillFilter {
+                symbol: None,
+                limit: Some(500),
+            })
+            .await
+            .unwrap_or_default();
+        let cooldowns = state.active_wash_sale_cooldowns(&fills).await;
+        let impact = gateway_core::compute_wash_sale_impact(&fills, &cooldowns);
+        (cooldowns, Some(impact))
+    } else {
+        (Vec::new(), None)
+    };
     let mut resp = (
         StatusCode::OK,
         Json(json!({
             "wash_sale_policy": policy.as_str(),
             "cooldowns": cooldowns,
+            "impact": impact,
         })),
     )
         .into_response();

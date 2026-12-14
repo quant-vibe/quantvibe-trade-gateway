@@ -224,10 +224,11 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <input id="pref-target-invested-cap" type="number" inputmode="decimal" min="0" step="0.01" placeholder="Uncapped" class="num">
         </div>
         <div class="field">
-          <label for="pref-wash-sale-policy">Wash-Sale Guard (30-Day IRS)</label>
+          <label for="pref-wash-sale-policy">Wash-Sale Guideline (30-Day IRS, Advisory)</label>
           <select id="pref-wash-sale-policy">
-            <option value="block">Block re-entry for 30 days (Default)</option>
-            <option value="warn">Warn AI in prompt only</option>
+            <option value="info">Info only — UI tracking, hidden from AI</option>
+            <option value="warn">Advisory warning — shown to AI (Default)</option>
+            <option value="off">Off — disable 30-day tracking</option>
           </select>
         </div>
         <div class="checkbox-row">
@@ -258,6 +259,40 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <button type="submit" class="btn btn-primary">Save Trading Preferences</button>
         </div>
       </form>
+    </section>
+
+    <section class="panel" aria-labelledby="wash-sales-heading">
+      <div class="panel-header">
+        <h2 id="wash-sales-heading">Wash-Sale Tax Impact (IRC &sect;1091, Informational)</h2>
+        <span id="ws-policy-pill" class="pill">--</span>
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label for="ws-tax-rate">Est. Marginal Tax Rate (%)</label>
+          <input id="ws-tax-rate" type="number" inputmode="decimal" min="0" max="60" step="0.5" value="24" class="num">
+        </div>
+      </div>
+      <p id="ws-impact-summary" class="muted num" aria-live="polite">Loading wash-sale telemetry...</p>
+      <p class="muted">Estimated from the latest 500 broker fills using FIFO &plusmn;30-day matching. IRC &sect;1091 defers disallowed losses into replacement cost basis rather than blocking trades. Not tax advice.</p>
+      <div class="table-wrap">
+        <table aria-label="Triggered IRC Section 1091 wash-sale events">
+          <thead>
+            <tr>
+              <th scope="col">Loss Date</th>
+              <th scope="col">Loss Symbol</th>
+              <th scope="col">Replacement</th>
+              <th scope="col">Rebuy (Days)</th>
+              <th scope="col" class="num">Qty (sh-eq)</th>
+              <th scope="col" class="num">Disallowed Loss</th>
+              <th scope="col" class="num">Est. Tax Deferred</th>
+              <th scope="col">Status</th>
+            </tr>
+          </thead>
+          <tbody id="ws-events-body">
+            <tr><td colspan="8" class="muted">No triggered wash sales detected.</td></tr>
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <section class="panel" aria-labelledby="approvals-heading">
@@ -773,6 +808,10 @@ pub const APP_JS: &str = r#"/* Strict CSP-safe, textContent-only, write-only con
   const credStatusBody = document.getElementById("cred-status-body");
   const pluginsBody = document.getElementById("plugins-body");
   const approvalsBody = document.getElementById("approvals-body");
+  const wsPolicyPill = document.getElementById("ws-policy-pill");
+  const wsTaxRateInput = document.getElementById("ws-tax-rate");
+  const wsImpactSummary = document.getElementById("ws-impact-summary");
+  const wsEventsBody = document.getElementById("ws-events-body");
   const alertsBody = document.getElementById("alerts-body");
   const alertDestsBody = document.getElementById("alert-dests-body");
   const alertDestForm = document.getElementById("alert-dest-form");
@@ -783,6 +822,78 @@ pub const APP_JS: &str = r#"/* Strict CSP-safe, textContent-only, write-only con
   const prefsForm = document.getElementById("prefs-form");
   const killDialog = document.getElementById("kill-dialog");
   let lastLoadedPrefs = null;
+  let lastWashSaleData = null;
+
+  function normWashSalePolicy(raw) {
+    const s = String(raw || "warn").toLowerCase();
+    return s === "info" ? "info" : s === "off" ? "off" : "warn";
+  }
+
+  function fmtUsdVal(raw) {
+    const n = Number(raw);
+    const safe = Number.isFinite(n) ? n : 0;
+    return "$" + safe.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function renderWashSales() {
+    if (!wsImpactSummary || !wsEventsBody) return;
+    const data = lastWashSaleData;
+    const rawRate = Number(wsTaxRateInput ? wsTaxRateInput.value : 24);
+    const ratePct = Number.isFinite(rawRate) ? Math.min(60, Math.max(0, rawRate)) : 24;
+    if (!data) {
+      wsImpactSummary.textContent = "Wash-sale telemetry unavailable.";
+      return;
+    }
+    const pol = normWashSalePolicy(data.wash_sale_policy);
+    if (wsPolicyPill) wsPolicyPill.textContent = pol.toUpperCase();
+    wsEventsBody.replaceChildren();
+    if (pol === "off" || !data.impact) {
+      wsImpactSummary.textContent = "Wash-sale tracking is OFF (switch to Info for UI-only tracking without feeding AI).";
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 8;
+      td.className = "muted";
+      td.textContent = "Tracking disabled.";
+      tr.appendChild(td);
+      wsEventsBody.appendChild(tr);
+      return;
+    }
+    const imp = data.impact;
+    const total = Number(imp.total_disallowed_loss_usd) || 0;
+    const openDef = Number(imp.open_deferred_loss_usd) || 0;
+    const activeCd = Number(imp.active_cooldown_loss_usd) || 0;
+    const factor = ratePct / 100;
+    wsImpactSummary.textContent =
+      `Triggered: ${imp.triggered_count || 0} (${imp.fills_analyzed || 0} fills) | ` +
+      `Disallowed Loss: ${fmtUsdVal(total)} (Est. Tax Deferred @ ${ratePct}%: ${fmtUsdVal(total * factor)}) | ` +
+      `Still Open Basis-Deferred: ${fmtUsdVal(openDef)} (${fmtUsdVal(openDef * factor)}) | ` +
+      `Active 30d Loss Window: ${fmtUsdVal(activeCd)}`;
+    const events = Array.isArray(imp.events) ? imp.events : [];
+    if (events.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 8;
+      td.className = "muted";
+      td.textContent = "No triggered wash sales in analyzed fills.";
+      tr.appendChild(td);
+      wsEventsBody.appendChild(tr);
+      return;
+    }
+    for (const ev of events) {
+      const tr = document.createElement("tr");
+      const dis = Number(ev.disallowed_loss_usd) || 0;
+      const off = Number(ev.window_days_offset) || 0;
+      appendCell(tr, ev.loss_date_et, "num");
+      appendCell(tr, ev.loss_symbol);
+      appendCell(tr, ev.replacement_symbol);
+      appendCell(tr, `${ev.replacement_date_et} (${off >= 0 ? "+" : ""}${off}d)`, "num");
+      appendCell(tr, String(ev.matched_share_equiv), "num");
+      appendCell(tr, fmtUsdVal(dis), "num");
+      appendCell(tr, fmtUsdVal(dis * factor), "num");
+      appendCell(tr, ev.replacement_still_open ? "Open (deferred)" : "Closed");
+      wsEventsBody.appendChild(tr);
+    }
+  }
 
   function showBanner(msg, isError) {
     banner.textContent = msg;
@@ -932,7 +1043,7 @@ pub const APP_JS: &str = r#"/* Strict CSP-safe, textContent-only, write-only con
         document.getElementById("pref-blocked-symbols").value = (prefs.blocked_symbols || []).join(", ");
         document.getElementById("pref-approval-threshold").value = prefs.approval_threshold_usd ? String(prefs.approval_threshold_usd) : "";
         document.getElementById("pref-target-invested-cap").value = prefs.target_invested_cap_usd != null ? String(prefs.target_invested_cap_usd) : "";
-        document.getElementById("pref-wash-sale-policy").value = prefs.wash_sale_policy === "warn" ? "warn" : "block";
+        document.getElementById("pref-wash-sale-policy").value = normWashSalePolicy(prefs.wash_sale_policy);
         document.getElementById("pref-require-bracket").checked = Boolean(prefs.require_bracket_on_entry ?? true);
         document.getElementById("pref-require-approval").checked = Boolean(prefs.require_approval);
         document.getElementById("pref-allow-equities").checked = Boolean(prefs.allow_equities ?? true);
@@ -1043,6 +1154,14 @@ pub const APP_JS: &str = r#"/* Strict CSP-safe, textContent-only, write-only con
         }
       }
     } catch (_err) {}
+
+    try {
+      const wsResp = await fetch("/v1/wash-sales", { headers: authHeaders(false) });
+      if (wsResp.ok) {
+        lastWashSaleData = await wsResp.json();
+        renderWashSales();
+      }
+    } catch (_err) {}
   }
 
   async function resolveApproval(approvalId, approve) {
@@ -1092,7 +1211,7 @@ pub const APP_JS: &str = r#"/* Strict CSP-safe, textContent-only, write-only con
       approval_threshold_usd: threshRaw || null,
       target_invested_cap_usd: targetCapRaw !== "" ? targetCapRaw : null,
       require_bracket_on_entry: document.getElementById("pref-require-bracket").checked,
-      wash_sale_policy: document.getElementById("pref-wash-sale-policy").value || "block",
+      wash_sale_policy: normWashSalePolicy(document.getElementById("pref-wash-sale-policy").value),
     };
     try {
       const resp = await fetch("/v1/preferences", {
@@ -1232,6 +1351,7 @@ pub const APP_JS: &str = r#"/* Strict CSP-safe, textContent-only, write-only con
     }
   }
 
+  if (wsTaxRateInput) wsTaxRateInput.addEventListener("input", renderWashSales);
   pluginSelect.addEventListener("change", syncPluginFormFields);
   envSelect.addEventListener("change", syncPluginFormFields);
   document.getElementById("refresh-btn").addEventListener("click", refreshAll);

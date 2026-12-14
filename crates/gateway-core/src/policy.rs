@@ -1051,7 +1051,7 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
     //     Applies ONLY to opening BUY / BUY_TO_OPEN orders; closing risk-reducing exits are ALWAYS allowed!
     if order.side == OrderSide::Buy
         && !risk_reducing
-        && ctx.config.wash_sale_policy != WashSalePolicy::Off
+        && ctx.config.wash_sale_policy.surfaces_to_decision()
     {
         if let Some(cooldown) = ctx
             .wash_sale_cooldowns
@@ -1072,7 +1072,7 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                         ),
                     );
                 }
-                WashSalePolicy::Off => {}
+                WashSalePolicy::Info | WashSalePolicy::Off => {}
             }
         }
     }

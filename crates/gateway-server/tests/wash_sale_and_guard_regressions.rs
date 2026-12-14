@@ -700,7 +700,7 @@ async fn irs_30_day_wash_sale_guard_block_warn_off_call_equivalence_and_wipe_rec
         .unwrap();
     assert_eq!(r_close.status(), 201);
 
-    // F. UI HTML & JS contract expose native `<select id="pref-wash-sale-policy">` (`block` & `warn`)!
+    // F. UI HTML & JS contract expose native `<select id="pref-wash-sale-policy">` (`warn` default & `off`, no `block` coercion).
     let ui_html = http.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
     let ui_js = http
         .get(format!("{base}/assets/app.js"))
@@ -712,10 +712,16 @@ async fn irs_30_day_wash_sale_guard_block_warn_off_call_equivalence_and_wipe_rec
         .unwrap();
     assert!(ui_html.contains("id=\"pref-wash-sale-policy\""));
     assert!(ui_html.contains("for=\"pref-wash-sale-policy\""));
-    assert!(ui_html.contains("value=\"block\""));
+    assert!(ui_html.contains("value=\"info\""));
     assert!(ui_html.contains("value=\"warn\""));
+    assert!(ui_html.contains("value=\"off\""));
+    assert!(ui_html.contains("id=\"ws-tax-rate\""));
+    assert!(!ui_html.contains("<option value=\"block\""));
     assert!(ui_js.contains("pref-wash-sale-policy"));
-    assert!(ui_js.contains("wash_sale_policy"));
+    assert!(ui_js.contains("normWashSalePolicy"));
+    assert!(ui_js.contains("/v1/wash-sales"));
+    assert!(!ui_js.contains("? \"warn\" : \"block\""));
+    assert!(!ui_js.contains("pref-wash-sale-policy\").value || \"block\""));
 
     // G. Switch to `warn` via PUT /v1/preferences -> BUY NVDA ALLOWED (no conflict with resting sell @ 136 since buy @ 132 < 136)!
     let mut warn_prefs = prefs_json.clone();
@@ -729,6 +735,32 @@ async fn irs_30_day_wash_sale_guard_block_warn_off_call_equivalence_and_wipe_rec
     assert_eq!(put_warn.status(), 200);
     let saved_warn: Value = put_warn.json().await.unwrap();
     assert_eq!(saved_warn["wash_sale_policy"], "warn");
+
+    // G2. Switch to `info` (UI-only) -> GET /v1/wash-sales exposes policy + impact summary without blocking decisions.
+    let mut info_prefs = prefs_json.clone();
+    info_prefs["wash_sale_policy"] = json!("info");
+    let put_info = http
+        .put(format!("{base}/v1/preferences"))
+        .json(&info_prefs)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_info.status(), 200);
+    let saved_info: Value = put_info.json().await.unwrap();
+    assert_eq!(saved_info["wash_sale_policy"], "info");
+    let ws_info: Value = http
+        .get(format!("{base}/v1/wash-sales"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_info["wash_sale_policy"], "info");
+    assert!(ws_info["impact"]["total_disallowed_loss_usd"].is_string());
+    assert!(ws_info["impact"]["active_cooldown_loss_usd"].is_string());
+    // Restore `warn` for the remainder of step G.
+    let _ = http.put(format!("{base}/v1/preferences")).json(&warn_prefs).send().await.unwrap();
 
     let r_nvda_warn = http
         .post(format!("{base}/v1/orders"))
