@@ -19,7 +19,7 @@ use gateway_plugin_sdk::{BrokerPlugin, PluginRegistry};
 use gateway_server::{build_router, GatewayServerConfig, GatewayState};
 use plugin_alpaca::{AlpacaCredentials, AlpacaPlugin, AlpacaPluginConfig};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -29,6 +29,7 @@ use tokio::sync::Mutex;
 struct RecordedRequest {
     status: String,
     nested: String,
+    direction: Option<String>,
     symbols: Option<String>,
     limit: Option<String>,
 }
@@ -38,6 +39,7 @@ struct LoopbackAlpacaState {
     requests: Vec<RecordedRequest>,
     open_orders: Value,
     closed_orders: Value,
+    closed_by_single_symbol: BTreeMap<String, Value>,
     all_orders: Value,
     fail_closed_status: Option<StatusCode>,
 }
@@ -57,10 +59,12 @@ async fn spawn_loopback_alpaca(
                  State(st): State<Arc<Mutex<LoopbackAlpacaState>>>| async move {
                     let mut guard = st.lock().await;
                     let status = q.get("status").cloned().unwrap_or_default();
+                    let symbols = q.get("symbols").cloned();
                     guard.requests.push(RecordedRequest {
                         status: status.clone(),
                         nested: q.get("nested").cloned().unwrap_or_default(),
-                        symbols: q.get("symbols").cloned(),
+                        direction: q.get("direction").cloned(),
+                        symbols: symbols.clone(),
                         limit: q.get("limit").cloned(),
                     });
                     if status == "closed" {
@@ -69,6 +73,13 @@ async fn spawn_loopback_alpaca(
                                 code,
                                 Json(json!({ "message": "upstream closed orders unavailable" })),
                             );
+                        }
+                        if let Some(sym_csv) = symbols.as_deref() {
+                            if !sym_csv.contains(',') {
+                                if let Some(per_sym) = guard.closed_by_single_symbol.get(sym_csv) {
+                                    return (StatusCode::OK, Json(per_sym.clone()));
+                                }
+                            }
                         }
                         return (StatusCode::OK, Json(guard.closed_orders.clone()));
                     }
@@ -324,10 +335,15 @@ async fn recovers_held_bracket_stop_leg_ignores_stale_and_preserves_netting() {
     assert_eq!(reqs[0].nested, "true");
     assert_eq!(reqs[1].status, "closed");
     assert_eq!(reqs[1].nested, "true");
+    assert_eq!(reqs[1].direction.as_deref(), Some("desc"));
     assert_eq!(reqs[1].limit.as_deref(), Some("500"));
-    let closed_syms = reqs[1].symbols.as_deref().unwrap_or_default();
-    assert!(closed_syms.contains("BRK.B"), "got {closed_syms}");
-    assert!(closed_syms.contains('U'), "got {closed_syms}");
+    let closed_sym_tokens: BTreeSet<&str> = reqs[1]
+        .symbols
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .collect();
+    assert_eq!(closed_sym_tokens, BTreeSet::from(["BRK.B", "U"]));
 
     let ids: Vec<&str> = orders.iter().map(|o| o.id.as_str()).collect();
     assert!(!ids.contains(&"a561f670-0000-4000-8000-000000000000"));
@@ -572,10 +588,15 @@ async fn oco_simple_and_nested_brackets_and_non_open_queries_make_only_one_reque
                 "QQQ",
                 "sell",
                 "stop",
-                "held"
+                "held",
             )
+            .class("bracket")
             .stop("485.00")
-            .build(),])
+            .build()])
+            .build(),
+        OrderFixture::new("oto-limit-1", "AMD", "sell", "limit", "new")
+            .class("oto")
+            .limit("180.00")
             .build(),
     ]);
 
@@ -583,8 +604,7 @@ async fn oco_simple_and_nested_brackets_and_non_open_queries_make_only_one_reque
         open_orders,
         closed_orders: json!([]),
         all_orders: json!([]),
-        fail_closed_status: None,
-        requests: Vec::new(),
+        ..Default::default()
     })
     .await;
     let plugin = paper_plugin(&alpaca_url);
@@ -597,7 +617,7 @@ async fn oco_simple_and_nested_brackets_and_non_open_queries_make_only_one_reque
         })
         .await
         .unwrap();
-    assert_eq!(open_res.len(), 3);
+    assert_eq!(open_res.len(), 4);
     assert_eq!(alpaca_state.lock().await.requests.len(), 1);
 
     let closed_res = plugin
@@ -635,10 +655,8 @@ async fn closed_lookup_failure_fails_closed_and_chunks_over_25_symbols() {
         .build(),]);
     let (alpaca_url, _) = spawn_loopback_alpaca(LoopbackAlpacaState {
         open_orders,
-        closed_orders: json!([]),
-        all_orders: json!([]),
         fail_closed_status: Some(StatusCode::SERVICE_UNAVAILABLE),
-        requests: Vec::new(),
+        ..Default::default()
     })
     .await;
     let err = paper_plugin(&alpaca_url)
@@ -651,6 +669,7 @@ async fn closed_lookup_failure_fails_closed_and_chunks_over_25_symbols() {
         .expect_err("503 on secondary status=closed lookup must fail closed");
     assert!(!err.to_string().is_empty());
 
+    let mut expected_syms = BTreeSet::new();
     let mut many_open = Vec::new();
     let mut many_closed = Vec::new();
     for i in 0..27u32 {
@@ -659,6 +678,7 @@ async fn closed_lookup_failure_fails_closed_and_chunks_over_25_symbols() {
             (b'A' + (i / 26) as u8) as char,
             (b'A' + (i % 26) as u8) as char
         );
+        expected_syms.insert(sym.clone());
         let tp_id = format!("tp-{i}");
         let sl_id = format!("sl-{i}");
         let parent_id = format!("parent-{i}");
@@ -702,6 +722,203 @@ async fn closed_lookup_failure_fails_closed_and_chunks_over_25_symbols() {
     assert_eq!(orders.len(), 54);
     let reqs = chunk_state.lock().await.requests.clone();
     assert_eq!(reqs.len(), 3);
-    assert_eq!(reqs[1].symbols.as_ref().unwrap().split(',').count(), 25);
-    assert_eq!(reqs[2].symbols.as_ref().unwrap().split(',').count(), 2);
+    let chunk1: BTreeSet<String> = reqs[1]
+        .symbols
+        .as_ref()
+        .unwrap()
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    let chunk2: BTreeSet<String> = reqs[2]
+        .symbols
+        .as_ref()
+        .unwrap()
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    assert_eq!(chunk1.len(), 25);
+    assert_eq!(chunk2.len(), 2);
+    assert!(chunk1.is_disjoint(&chunk2));
+    assert_eq!(
+        chunk1.union(&chunk2).cloned().collect::<BTreeSet<_>>(),
+        expected_syms
+    );
+}
+
+#[tokio::test]
+async fn same_symbol_multi_bracket_and_unfilled_addon_still_recover_held_stops() {
+    let open_orders = json!([
+        // (a) XOM has BOTH a detached filled bracket (hidden SL) AND an unfilled nested add-on bracket.
+        OrderFixture::new("xom-tp-1", "XOM", "sell", "limit", "new")
+            .class("bracket")
+            .limit("125.00")
+            .build(),
+        OrderFixture::new("xom-addon-entry", "XOM", "buy", "limit", "new")
+            .class("bracket")
+            .limit("110.00")
+            .legs(vec![
+                OrderFixture::new("xom-addon-tp", "XOM", "sell", "limit", "held")
+                    .class("bracket")
+                    .limit("130.00")
+                    .build(),
+                OrderFixture::new("xom-addon-sl", "XOM", "sell", "stop", "held")
+                    .class("bracket")
+                    .stop("102.00")
+                    .build(),
+            ])
+            .build(),
+        // (b) META has TWO detached filled brackets: parent-1 shows both legs, parent-2 hides its SL.
+        OrderFixture::new("meta-tp-1", "META", "sell", "limit", "new")
+            .class("bracket")
+            .limit("650.00")
+            .parent("meta-parent-1")
+            .build(),
+        OrderFixture::new("meta-sl-1", "META", "sell", "stop", "new")
+            .class("bracket")
+            .stop("580.00")
+            .parent("meta-parent-1")
+            .build(),
+        OrderFixture::new("meta-tp-2", "META", "sell", "limit", "new")
+            .class("bracket")
+            .limit("660.00")
+            .parent("meta-parent-2")
+            .build(),
+    ]);
+    let closed_orders = json!([
+        OrderFixture::new("xom-parent-1", "XOM", "buy", "market", "filled")
+            .class("bracket")
+            .legs(vec![
+                OrderFixture::new("xom-tp-1", "XOM", "sell", "limit", "new")
+                    .class("bracket")
+                    .limit("125.00")
+                    .build(),
+                OrderFixture::new("xom-sl-1", "XOM", "sell", "stop", "held")
+                    .class("bracket")
+                    .stop("105.00")
+                    .build(),
+            ])
+            .build(),
+        OrderFixture::new("meta-parent-2", "META", "buy", "market", "filled")
+            .class("bracket")
+            .legs(vec![
+                OrderFixture::new("meta-tp-2", "META", "sell", "limit", "new")
+                    .class("bracket")
+                    .limit("660.00")
+                    .build(),
+                OrderFixture::new("meta-sl-2", "META", "sell", "stop", "held")
+                    .class("bracket")
+                    .stop("590.00")
+                    .build(),
+            ])
+            .build(),
+    ]);
+
+    let (alpaca_url, _) = spawn_loopback_alpaca(LoopbackAlpacaState {
+        open_orders,
+        closed_orders,
+        ..Default::default()
+    })
+    .await;
+    let orders = paper_plugin(&alpaca_url)
+        .list_orders(&OrderFilter {
+            status: Some("open".to_string()),
+            limit: None,
+            symbols: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let ids: BTreeSet<&str> = orders.iter().map(|o| o.id.as_str()).collect();
+    assert!(ids.contains("xom-sl-1"), "got {ids:?}");
+    assert!(ids.contains("meta-sl-2"), "got {ids:?}");
+}
+
+#[tokio::test]
+async fn skips_malformed_non_bracket_closed_rows_and_retries_crowded_500_batches() {
+    let open_orders = json!([
+        OrderFixture::new("churn-tp-1", "CHURN", "sell", "limit", "new")
+            .class("bracket")
+            .limit("25.00")
+            .build(),
+        OrderFixture::new("prot-tp-1", "PROTECTED", "sell", "limit", "new")
+            .class("bracket")
+            .limit("95.00")
+            .build(),
+    ]);
+
+    // 499 minimal non-bracket malformed-qty rows for CHURN + 1 CHURN bracket parent = 500 rows,
+    // crowding PROTECTED out of the multi-symbol batch. Individual PROTECTED lookup recovers it.
+    let mut batch_closed = Vec::with_capacity(500);
+    for i in 0..499u32 {
+        batch_closed.push(json!({
+            "id": format!("churn-simple-{i}"),
+            "symbol": "CHURN",
+            "qty": "not-a-decimal",
+            "order_class": "simple",
+            "type": "limit",
+            "side": "buy",
+            "time_in_force": "day",
+            "status": "filled"
+        }));
+    }
+    batch_closed.push(
+        OrderFixture::new("churn-parent-1", "CHURN", "buy", "market", "filled")
+            .class("bracket")
+            .legs(vec![
+                OrderFixture::new("churn-tp-1", "CHURN", "sell", "limit", "new")
+                    .class("bracket")
+                    .limit("25.00")
+                    .build(),
+                OrderFixture::new("churn-sl-1", "CHURN", "sell", "stop", "held")
+                    .class("bracket")
+                    .stop("18.00")
+                    .build(),
+            ])
+            .build(),
+    );
+
+    let protected_closed =
+        json!([
+            OrderFixture::new("prot-parent-1", "PROTECTED", "buy", "market", "filled")
+                .class("bracket")
+                .legs(vec![
+                    OrderFixture::new("prot-tp-1", "PROTECTED", "sell", "limit", "new")
+                        .class("bracket")
+                        .limit("95.00")
+                        .build(),
+                    OrderFixture::new("prot-sl-1", "PROTECTED", "sell", "stop", "held")
+                        .class("bracket")
+                        .stop("75.00")
+                        .build(),
+                ])
+                .build(),
+        ]);
+
+    let mut closed_by_single_symbol = BTreeMap::new();
+    closed_by_single_symbol.insert("PROTECTED".to_string(), protected_closed);
+
+    let (alpaca_url, alpaca_state) = spawn_loopback_alpaca(LoopbackAlpacaState {
+        open_orders,
+        closed_orders: Value::Array(batch_closed),
+        closed_by_single_symbol,
+        ..Default::default()
+    })
+    .await;
+    let orders = paper_plugin(&alpaca_url)
+        .list_orders(&OrderFilter {
+            status: Some("open".to_string()),
+            limit: None,
+            symbols: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let ids: BTreeSet<&str> = orders.iter().map(|o| o.id.as_str()).collect();
+    assert!(ids.contains("churn-sl-1"), "got {ids:?}");
+    assert!(ids.contains("prot-sl-1"), "got {ids:?}");
+
+    let reqs = alpaca_state.lock().await.requests.clone();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[2].status, "closed");
+    assert_eq!(reqs[2].symbols.as_deref(), Some("PROTECTED"));
 }

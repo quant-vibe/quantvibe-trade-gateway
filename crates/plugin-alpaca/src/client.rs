@@ -1,6 +1,11 @@
 //! Async native Alpaca Trading API v2 client implementing [`BrokerPlugin`] by delegating
 //! HTTP transport, authentication, error redaction, and endpoint calls to [`alpaca_markets::AlpacaClient`].
 
+use crate::bracket_recovery::{
+    backfill_parent_order_ids, collect_orphan_bracket_symbols, collect_recovered_bracket_legs,
+    is_raw_bracket_parent_wire, scan_open_order_tree, OpenOrderScan, CLOSED_BRACKET_RECOVERY_LIMIT,
+    CLOSED_BRACKET_SYMBOL_CHUNK,
+};
 use crate::config::{to_alpaca_env, AlpacaPluginConfig};
 use crate::wire::{
     build_alpaca_create_order_wire, build_alpaca_replace_order_wire, map_alpaca_account,
@@ -16,8 +21,8 @@ use chrono::SecondsFormat;
 use gateway_core::{
     canonicalize_symbol, current_us_market_clock, is_occ_option_symbol, redact_secrets, Account,
     Asset, AssetClass, Fill, FillFilter, FixedDecimal, GatewayError, HealthStatus, LiveQuote,
-    MarketClock, Order, OrderClass, OrderFilter, OrderRequest, OrderType, PluginCapabilities,
-    Position, ReplaceOrderRequest, ScheduleMode, SecretString,
+    MarketClock, Order, OrderFilter, OrderRequest, PluginCapabilities, Position,
+    ReplaceOrderRequest, ScheduleMode, SecretString,
 };
 use gateway_plugin_sdk::{
     BrokerPlugin, CredentialFieldSpec, PluginMetadata, PluginTransport, TradeUpdatesStreamSpec,
@@ -26,166 +31,6 @@ use gateway_plugin_sdk::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Instant;
-
-const CLOSED_BRACKET_RECOVERY_LIMIT: u16 = 500;
-const CLOSED_BRACKET_SYMBOL_CHUNK: usize = 25;
-
-#[derive(Default)]
-struct SymbolOpenBracketState {
-    wire_symbol: String,
-    has_visible_bracket_stop: bool,
-    has_visible_bracket_limit: bool,
-    has_detached_bracket: bool,
-    has_detached_oto: bool,
-}
-
-#[derive(Default)]
-struct OpenOrderScan {
-    seen_ids: BTreeSet<String>,
-    open_bracket_ids: BTreeSet<String>,
-    open_bracket_parent_ids: BTreeSet<String>,
-    by_symbol: BTreeMap<String, SymbolOpenBracketState>,
-}
-
-fn scan_open_order_tree(ord: &Order, in_bracket_or_oto: bool, scan: &mut OpenOrderScan) {
-    let clean_id = ord.id.trim();
-    if !clean_id.is_empty() {
-        scan.seen_ids.insert(clean_id.to_string());
-    }
-    let ord_is_bracket_or_oto = matches!(ord.order_class, OrderClass::Bracket | OrderClass::Oto);
-    let effective_bracket_or_oto = in_bracket_or_oto || ord_is_bracket_or_oto;
-
-    if !ord.status.is_terminal() {
-        let canon_sym = canonicalize_symbol(&ord.symbol);
-        if !canon_sym.is_empty() {
-            let entry = scan.by_symbol.entry(canon_sym).or_default();
-            if entry.wire_symbol.is_empty() {
-                let wire = ord.broker_symbol.trim();
-                entry.wire_symbol = if wire.is_empty() {
-                    ord.symbol.trim().to_ascii_uppercase()
-                } else {
-                    wire.to_string()
-                };
-            }
-            if effective_bracket_or_oto {
-                match ord.order_type {
-                    OrderType::Stop | OrderType::StopLimit => entry.has_visible_bracket_stop = true,
-                    OrderType::Limit => entry.has_visible_bracket_limit = true,
-                    _ => {}
-                }
-            }
-            if ord_is_bracket_or_oto {
-                if !clean_id.is_empty() {
-                    scan.open_bracket_ids.insert(clean_id.to_string());
-                }
-                if let Some(pid) = ord
-                    .parent_order_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    scan.open_bracket_parent_ids.insert(pid.to_string());
-                }
-                if ord.legs.is_empty() {
-                    match ord.order_class {
-                        OrderClass::Bracket => entry.has_detached_bracket = true,
-                        OrderClass::Oto => entry.has_detached_oto = true,
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    for leg in &ord.legs {
-        scan_open_order_tree(leg, effective_bracket_or_oto, scan);
-    }
-}
-
-fn collect_orphan_bracket_symbols(scan: &OpenOrderScan) -> Vec<String> {
-    scan.by_symbol
-        .values()
-        .filter(|st| {
-            !st.wire_symbol.is_empty()
-                && (((st.has_detached_bracket || st.has_detached_oto)
-                    && !st.has_visible_bracket_stop)
-                    || (st.has_detached_bracket && !st.has_visible_bracket_limit))
-        })
-        .map(|st| st.wire_symbol.clone())
-        .collect()
-}
-
-fn backfill_parent_order_ids(ord: &mut Order, backfills: &BTreeMap<String, String>) {
-    if ord
-        .parent_order_id
-        .as_deref()
-        .map(str::trim)
-        .is_none_or(str::is_empty)
-    {
-        if let Some(pid) = backfills.get(ord.id.trim()) {
-            ord.parent_order_id = Some(pid.clone());
-        }
-    }
-    for leg in &mut ord.legs {
-        backfill_parent_order_ids(leg, backfills);
-    }
-}
-
-fn collect_recovered_bracket_legs(
-    closed_parents: Vec<Order>,
-    scan: &mut OpenOrderScan,
-    parent_backfills: &mut BTreeMap<String, String>,
-) -> Vec<Order> {
-    let mut recovered = Vec::new();
-    for parent in closed_parents {
-        if !matches!(parent.order_class, OrderClass::Bracket | OrderClass::Oto)
-            || parent.legs.is_empty()
-        {
-            continue;
-        }
-        let parent_id = parent.id.trim().to_string();
-        let matched_open_ids: Vec<String> = parent
-            .legs
-            .iter()
-            .filter_map(|leg| {
-                let lid = leg.id.trim();
-                (!lid.is_empty() && scan.open_bracket_ids.contains(lid)).then(|| lid.to_string())
-            })
-            .collect();
-        let parent_matches_open = (!parent_id.is_empty()
-            && scan.open_bracket_parent_ids.contains(&parent_id))
-            || !matched_open_ids.is_empty();
-        if !parent_matches_open {
-            continue;
-        }
-        if !parent_id.is_empty() {
-            for lid in matched_open_ids {
-                parent_backfills
-                    .entry(lid)
-                    .or_insert_with(|| parent_id.clone());
-            }
-        }
-        for mut leg in parent.legs {
-            if leg.status.is_terminal() {
-                continue;
-            }
-            let leg_id = leg.id.trim().to_string();
-            if leg_id.is_empty() || !scan.seen_ids.insert(leg_id) {
-                continue;
-            }
-            if leg
-                .parent_order_id
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(str::is_empty)
-                && !parent_id.is_empty()
-            {
-                leg.parent_order_id = Some(parent_id.clone());
-            }
-            recovered.push(leg);
-        }
-    }
-    recovered
-}
 
 /// Built-in Alpaca Trading API v2 plugin backed by [`alpaca_markets::AlpacaClient`].
 pub struct AlpacaPlugin {
@@ -344,7 +189,45 @@ impl AlpacaPlugin {
         }
         out
     }
-    /// Recover active `held` bracket/OTO legs that Alpaca omits from `GET /v2/orders?status=open`
+    async fn fetch_closed_bracket_batch(
+        &self,
+        symbols: &[String],
+        orders: &mut Vec<Order>,
+        scan: &mut OpenOrderScan,
+        parent_backfills: &mut BTreeMap<String, String>,
+        matched_canon_syms: &mut BTreeSet<String>,
+    ) -> Result<usize, GatewayError> {
+        let secrets = self.secrets();
+        let closed_params = ListOrdersParams {
+            status: QueryOrderStatus::Closed,
+            limit: CLOSED_BRACKET_RECOVERY_LIMIT,
+            after: None,
+            until: None,
+            direction: Some("desc".to_string()),
+            nested: true,
+            symbols: symbols.to_vec(),
+        };
+        let raw_closed = self
+            .client
+            .list_orders(&closed_params)
+            .await
+            .map_err(|e| map_alpaca_error(e, &secrets))?;
+        let raw_len = raw_closed.len();
+        let closed_parents = raw_closed
+            .into_iter()
+            .filter(is_raw_bracket_parent_wire)
+            .map(|w| map_alpaca_order(w, &self.config.plugin_id))
+            .collect::<Result<Vec<_>, _>>()?;
+        orders.extend(collect_recovered_bracket_legs(
+            closed_parents,
+            scan,
+            parent_backfills,
+            matched_canon_syms,
+        ));
+        Ok(raw_len)
+    }
+
+    /// Recover active `held` bracket legs that Alpaca omits from `GET /v2/orders?status=open`
     /// once the entry parent order has reached `filled` and moved under `status=closed`.
     async fn recover_held_bracket_legs(&self, orders: &mut Vec<Order>) -> Result<(), GatewayError> {
         let mut scan = OpenOrderScan::default();
@@ -356,32 +239,35 @@ impl AlpacaPlugin {
             return Ok(());
         }
 
-        let secrets = self.secrets();
         let mut parent_backfills = BTreeMap::new();
+        let mut matched_canon_syms = BTreeSet::new();
         for chunk in orphan_syms.chunks(CLOSED_BRACKET_SYMBOL_CHUNK) {
-            let closed_params = ListOrdersParams {
-                status: QueryOrderStatus::Closed,
-                limit: CLOSED_BRACKET_RECOVERY_LIMIT,
-                after: None,
-                until: None,
-                direction: Some("desc".to_string()),
-                nested: true,
-                symbols: chunk.to_vec(),
-            };
-            let raw_closed = self
-                .client
-                .list_orders(&closed_params)
-                .await
-                .map_err(|e| map_alpaca_error(e, &secrets))?;
-            let closed_parents = raw_closed
-                .into_iter()
-                .map(|w| map_alpaca_order(w, &self.config.plugin_id))
-                .collect::<Result<Vec<_>, _>>()?;
-            orders.extend(collect_recovered_bracket_legs(
-                closed_parents,
-                &mut scan,
-                &mut parent_backfills,
-            ));
+            let raw_len = self
+                .fetch_closed_bracket_batch(
+                    chunk,
+                    orders,
+                    &mut scan,
+                    &mut parent_backfills,
+                    &mut matched_canon_syms,
+                )
+                .await?;
+            // If a multi-symbol page hit the 500-order cap, retry any unmatched symbol singly so
+            // one high-churn ticker cannot crowd out sibling symbols' bracket parents.
+            if raw_len >= usize::from(CLOSED_BRACKET_RECOVERY_LIMIT) && chunk.len() > 1 {
+                for sym in chunk {
+                    let canon = canonicalize_symbol(sym);
+                    if !canon.is_empty() && !matched_canon_syms.contains(&canon) {
+                        self.fetch_closed_bracket_batch(
+                            std::slice::from_ref(sym),
+                            orders,
+                            &mut scan,
+                            &mut parent_backfills,
+                            &mut matched_canon_syms,
+                        )
+                        .await?;
+                    }
+                }
+            }
         }
         if !parent_backfills.is_empty() {
             for ord in orders.iter_mut() {
