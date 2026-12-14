@@ -11,12 +11,13 @@ pub(crate) const CLOSED_BRACKET_SYMBOL_CHUNK: usize = 25;
 struct DetachedBracketParentGroup {
     has_stop: bool,
     has_limit: bool,
+    leg_ids: Vec<String>,
 }
 
 #[derive(Default)]
 struct SymbolDetachedBracketState {
     wire_symbol: String,
-    has_unlinked_detached_bracket: bool,
+    unlinked_leg_ids: Vec<String>,
     by_parent: BTreeMap<String, DetachedBracketParentGroup>,
 }
 
@@ -25,6 +26,8 @@ pub(crate) struct OpenOrderScan {
     seen_ids: BTreeSet<String>,
     open_bracket_ids: BTreeSet<String>,
     open_bracket_parent_ids: BTreeSet<String>,
+    covered_open_leg_ids: BTreeSet<String>,
+    covered_parent_ids: BTreeSet<String>,
     by_symbol: BTreeMap<String, SymbolDetachedBracketState>,
 }
 
@@ -64,13 +67,16 @@ pub(crate) fn scan_open_order_tree(ord: &Order, in_nested_legs: bool, scan: &mut
             {
                 scan.open_bracket_parent_ids.insert(pid.to_string());
                 let group = entry.by_parent.entry(pid.to_string()).or_default();
+                if !clean_id.is_empty() {
+                    group.leg_ids.push(clean_id.to_string());
+                }
                 match ord.order_type {
                     OrderType::Stop | OrderType::StopLimit => group.has_stop = true,
                     OrderType::Limit => group.has_limit = true,
                     _ => {}
                 }
             } else {
-                entry.has_unlinked_detached_bracket = true;
+                entry.unlinked_leg_ids.push(clean_id.to_string());
             }
         }
     }
@@ -87,11 +93,36 @@ pub(crate) fn collect_orphan_bracket_symbols(scan: &OpenOrderScan) -> Vec<String
         .values()
         .filter(|st| {
             !st.wire_symbol.is_empty()
-                && (st.has_unlinked_detached_bracket
+                && (!st.unlinked_leg_ids.is_empty()
                     || st.by_parent.values().any(|g| !g.has_stop || !g.has_limit))
         })
         .map(|st| st.wire_symbol.clone())
         .collect()
+}
+
+/// Returns `true` if `symbol` still has any orphan/unlinked detached `bracket` leg whose closed
+/// parent has not yet been matched in `scan`, so crowded 500-row batches retry it singly.
+pub(crate) fn symbol_needs_crowding_retry(scan: &OpenOrderScan, symbol: &str) -> bool {
+    let canon = canonicalize_symbol(symbol);
+    let Some(st) = scan.by_symbol.get(&canon) else {
+        return false;
+    };
+    if st
+        .unlinked_leg_ids
+        .iter()
+        .any(|lid| lid.is_empty() || !scan.covered_open_leg_ids.contains(lid))
+    {
+        return true;
+    }
+    st.by_parent.iter().any(|(pid, group)| {
+        (!group.has_stop || !group.has_limit)
+            && !scan.covered_parent_ids.contains(pid)
+            && (group.leg_ids.is_empty()
+                || group
+                    .leg_ids
+                    .iter()
+                    .any(|lid| !scan.covered_open_leg_ids.contains(lid)))
+    })
 }
 
 /// Pre-filter raw Alpaca wire orders before `map_alpaca_order` so unrelated malformed historical
@@ -127,7 +158,6 @@ pub(crate) fn collect_recovered_bracket_legs(
     closed_parents: Vec<Order>,
     scan: &mut OpenOrderScan,
     parent_backfills: &mut BTreeMap<String, String>,
-    matched_canon_syms: &mut BTreeSet<String>,
 ) -> Vec<Order> {
     let mut recovered = Vec::new();
     for parent in closed_parents {
@@ -149,12 +179,12 @@ pub(crate) fn collect_recovered_bracket_legs(
         if !parent_matches_open {
             continue;
         }
-        let canon_sym = canonicalize_symbol(&parent.symbol);
-        if !canon_sym.is_empty() {
-            matched_canon_syms.insert(canon_sym);
-        }
         if !parent_id.is_empty() {
-            for lid in matched_open_ids {
+            scan.covered_parent_ids.insert(parent_id.clone());
+        }
+        for lid in matched_open_ids {
+            scan.covered_open_leg_ids.insert(lid.clone());
+            if !parent_id.is_empty() {
                 parent_backfills
                     .entry(lid)
                     .or_insert_with(|| parent_id.clone());

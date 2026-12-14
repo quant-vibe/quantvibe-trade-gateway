@@ -922,3 +922,154 @@ async fn skips_malformed_non_bracket_closed_rows_and_retries_crowded_500_batches
     assert_eq!(reqs[2].status, "closed");
     assert_eq!(reqs[2].symbols.as_deref(), Some("PROTECTED"));
 }
+
+#[tokio::test]
+async fn same_symbol_two_brackets_retries_singly_when_second_parent_is_crowded() {
+    // Variant A: CHURN + META where META has TWO incomplete detached brackets (`meta-parent-1` &
+    // `meta-parent-2`), and the 500-row batch returns `meta-parent-1` while crowding out `meta-parent-2`.
+    let open_incomplete = json!([
+        OrderFixture::new("churn-tp-1", "CHURN", "sell", "limit", "new")
+            .class("bracket")
+            .limit("25.00")
+            .build(),
+        OrderFixture::new("meta-tp-1", "META", "sell", "limit", "new")
+            .class("bracket")
+            .limit("650.00")
+            .parent("meta-parent-1")
+            .build(),
+        OrderFixture::new("meta-tp-2", "META", "sell", "limit", "new")
+            .class("bracket")
+            .limit("660.00")
+            .parent("meta-parent-2")
+            .build(),
+    ]);
+    let mut batch_closed = Vec::with_capacity(500);
+    for i in 0..498u32 {
+        batch_closed.push(json!({
+            "id": format!("churn-filler-{i}"),
+            "symbol": "CHURN",
+            "qty": "1",
+            "order_class": "simple",
+            "type": "limit",
+            "side": "buy",
+            "time_in_force": "day",
+            "status": "filled"
+        }));
+    }
+    batch_closed.push(
+        OrderFixture::new("churn-parent-1", "CHURN", "buy", "market", "filled")
+            .class("bracket")
+            .legs(vec![
+                OrderFixture::new("churn-tp-1", "CHURN", "sell", "limit", "new")
+                    .class("bracket")
+                    .limit("25.00")
+                    .build(),
+                OrderFixture::new("churn-sl-1", "CHURN", "sell", "stop", "held")
+                    .class("bracket")
+                    .stop("18.00")
+                    .build(),
+            ])
+            .build(),
+    );
+    let meta_parent_1 = OrderFixture::new("meta-parent-1", "META", "buy", "market", "filled")
+        .class("bracket")
+        .legs(vec![
+            OrderFixture::new("meta-tp-1", "META", "sell", "limit", "new")
+                .class("bracket")
+                .limit("650.00")
+                .build(),
+            OrderFixture::new("meta-sl-1", "META", "sell", "stop", "held")
+                .class("bracket")
+                .stop("580.00")
+                .build(),
+        ])
+        .build();
+    batch_closed.push(meta_parent_1.clone());
+
+    let meta_parent_2 = OrderFixture::new("meta-parent-2", "META", "buy", "market", "filled")
+        .class("bracket")
+        .legs(vec![
+            OrderFixture::new("meta-tp-2", "META", "sell", "limit", "new")
+                .class("bracket")
+                .limit("660.00")
+                .build(),
+            OrderFixture::new("meta-sl-2", "META", "sell", "stop", "held")
+                .class("bracket")
+                .stop("590.00")
+                .build(),
+        ])
+        .build();
+
+    let mut closed_by_single_symbol = BTreeMap::new();
+    closed_by_single_symbol.insert(
+        "META".to_string(),
+        json!([meta_parent_1.clone(), meta_parent_2.clone()]),
+    );
+
+    let (url_a, state_a) = spawn_loopback_alpaca(LoopbackAlpacaState {
+        open_orders: open_incomplete,
+        closed_orders: Value::Array(batch_closed.clone()),
+        closed_by_single_symbol: closed_by_single_symbol.clone(),
+        ..Default::default()
+    })
+    .await;
+    let orders_a = paper_plugin(&url_a)
+        .list_orders(&OrderFilter {
+            status: Some("open".to_string()),
+            limit: None,
+            symbols: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let ids_a: BTreeSet<&str> = orders_a.iter().map(|o| o.id.as_str()).collect();
+    assert!(ids_a.contains("churn-sl-1"), "got {ids_a:?}");
+    assert!(ids_a.contains("meta-sl-1"), "got {ids_a:?}");
+    assert!(ids_a.contains("meta-sl-2"), "got {ids_a:?}");
+    let reqs_a = state_a.lock().await.requests.clone();
+    assert_eq!(reqs_a.len(), 3);
+    assert_eq!(reqs_a[2].symbols.as_deref(), Some("META"));
+
+    // Variant B: `meta-parent-1` is already paired in `open`, `meta-parent-2` is incomplete,
+    // and the 500-row batch returns `meta-parent-1` while crowding out `meta-parent-2`.
+    let open_paired_plus_orphan = json!([
+        OrderFixture::new("churn-tp-1", "CHURN", "sell", "limit", "new")
+            .class("bracket")
+            .limit("25.00")
+            .build(),
+        OrderFixture::new("meta-tp-1", "META", "sell", "limit", "new")
+            .class("bracket")
+            .limit("650.00")
+            .parent("meta-parent-1")
+            .build(),
+        OrderFixture::new("meta-sl-1", "META", "sell", "stop", "new")
+            .class("bracket")
+            .stop("580.00")
+            .parent("meta-parent-1")
+            .build(),
+        OrderFixture::new("meta-tp-2", "META", "sell", "limit", "new")
+            .class("bracket")
+            .limit("660.00")
+            .parent("meta-parent-2")
+            .build(),
+    ]);
+    let (url_b, state_b) = spawn_loopback_alpaca(LoopbackAlpacaState {
+        open_orders: open_paired_plus_orphan,
+        closed_orders: Value::Array(batch_closed),
+        closed_by_single_symbol,
+        ..Default::default()
+    })
+    .await;
+    let orders_b = paper_plugin(&url_b)
+        .list_orders(&OrderFilter {
+            status: Some("open".to_string()),
+            limit: None,
+            symbols: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let ids_b: BTreeSet<&str> = orders_b.iter().map(|o| o.id.as_str()).collect();
+    assert!(ids_b.contains("meta-sl-2"), "got {ids_b:?}");
+    let reqs_b = state_b.lock().await.requests.clone();
+    assert_eq!(reqs_b.len(), 3);
+    assert_eq!(reqs_b[2].symbols.as_deref(), Some("META"));
+}

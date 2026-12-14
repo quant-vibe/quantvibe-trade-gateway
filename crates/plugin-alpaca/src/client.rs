@@ -3,8 +3,8 @@
 
 use crate::bracket_recovery::{
     backfill_parent_order_ids, collect_orphan_bracket_symbols, collect_recovered_bracket_legs,
-    is_raw_bracket_parent_wire, scan_open_order_tree, OpenOrderScan, CLOSED_BRACKET_RECOVERY_LIMIT,
-    CLOSED_BRACKET_SYMBOL_CHUNK,
+    is_raw_bracket_parent_wire, scan_open_order_tree, symbol_needs_crowding_retry, OpenOrderScan,
+    CLOSED_BRACKET_RECOVERY_LIMIT, CLOSED_BRACKET_SYMBOL_CHUNK,
 };
 use crate::config::{to_alpaca_env, AlpacaPluginConfig};
 use crate::wire::{
@@ -195,7 +195,6 @@ impl AlpacaPlugin {
         orders: &mut Vec<Order>,
         scan: &mut OpenOrderScan,
         parent_backfills: &mut BTreeMap<String, String>,
-        matched_canon_syms: &mut BTreeSet<String>,
     ) -> Result<usize, GatewayError> {
         let secrets = self.secrets();
         let closed_params = ListOrdersParams {
@@ -222,7 +221,6 @@ impl AlpacaPlugin {
             closed_parents,
             scan,
             parent_backfills,
-            matched_canon_syms,
         ));
         Ok(raw_len)
     }
@@ -240,29 +238,21 @@ impl AlpacaPlugin {
         }
 
         let mut parent_backfills = BTreeMap::new();
-        let mut matched_canon_syms = BTreeSet::new();
         for chunk in orphan_syms.chunks(CLOSED_BRACKET_SYMBOL_CHUNK) {
             let raw_len = self
-                .fetch_closed_bracket_batch(
-                    chunk,
-                    orders,
-                    &mut scan,
-                    &mut parent_backfills,
-                    &mut matched_canon_syms,
-                )
+                .fetch_closed_bracket_batch(chunk, orders, &mut scan, &mut parent_backfills)
                 .await?;
-            // If a multi-symbol page hit the 500-order cap, retry any unmatched symbol singly so
-            // one high-churn ticker cannot crowd out sibling symbols' bracket parents.
+            // If a multi-symbol page hit the 500-order cap, retry any symbol whose detached legs
+            // remain uncovered individually so one high-churn ticker cannot crowd out siblings or
+            // second brackets on the same symbol.
             if raw_len >= usize::from(CLOSED_BRACKET_RECOVERY_LIMIT) && chunk.len() > 1 {
                 for sym in chunk {
-                    let canon = canonicalize_symbol(sym);
-                    if !canon.is_empty() && !matched_canon_syms.contains(&canon) {
+                    if symbol_needs_crowding_retry(&scan, sym) {
                         self.fetch_closed_bracket_batch(
                             std::slice::from_ref(sym),
                             orders,
                             &mut scan,
                             &mut parent_backfills,
-                            &mut matched_canon_syms,
                         )
                         .await?;
                     }
