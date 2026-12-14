@@ -249,11 +249,21 @@ pub struct PolicyContext {
 
 /// Validate `client_order_id` syntax (`1..=128` safe ASCII characters).
 pub fn validate_client_order_id(cid: &str) -> Result<String, GatewayError> {
+    if cid.bytes().any(|b| b.is_ascii_control()) {
+        return Err(GatewayError::Validation(
+            "client_order_id must not contain ASCII control characters".to_string(),
+        ));
+    }
     let clean = cid.trim();
     if clean.is_empty() || clean.len() > MAX_CLIENT_ORDER_ID_LEN {
         return Err(GatewayError::Validation(format!(
             "client_order_id must be 1..={MAX_CLIENT_ORDER_ID_LEN} characters"
         )));
+    }
+    if clean == "." || clean == ".." || clean.contains("..") {
+        return Err(GatewayError::Validation(
+            "client_order_id must not contain dot-traversal segments".to_string(),
+        ));
     }
     if !clean
         .bytes()
@@ -988,40 +998,26 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
 
     // 6. Daily loss circuit breaker, peak-to-trough drawdown cap & daily order count (risk-increasing orders)
     if !risk_reducing {
-        if let Ok(neg_limit) = ctx.config.max_daily_loss.checked_neg() {
+        if ctx.config.max_daily_loss.is_negative() {
+            record("daily_loss_limit", false, format!("invalid negative max_daily_loss ({}) fails closed", ctx.config.max_daily_loss));
+        } else if let Ok(neg_limit) = ctx.config.max_daily_loss.checked_neg() {
             if ctx.daily_pnl <= neg_limit && ctx.config.max_daily_loss.is_positive() {
-                record(
-                    "daily_loss_limit",
-                    false,
-                    format!(
-                        "daily PnL ({}) breached max daily loss limit (-{})",
-                        ctx.daily_pnl, ctx.config.max_daily_loss
-                    ),
-                );
+                record("daily_loss_limit", false, format!("daily PnL ({}) breached max daily loss limit (-{})", ctx.daily_pnl, ctx.config.max_daily_loss));
             } else {
-                record(
-                    "daily_loss_limit",
-                    true,
-                    format!("daily PnL ({}) within limit", ctx.daily_pnl),
-                );
+                record("daily_loss_limit", true, format!("daily PnL ({}) within limit", ctx.daily_pnl));
             }
         }
-        if ctx.config.max_drawdown_pct.is_positive() {
+        if ctx.config.max_drawdown_pct.is_negative() || ctx.config.max_drawdown_pct > FixedDecimal::ONE {
+            record("max_drawdown_pct", false, format!("invalid max_drawdown_pct ({}) outside [0, 1] fails closed", ctx.config.max_drawdown_pct));
+        } else if ctx.config.max_drawdown_pct.is_positive() {
             if let Some(peak) = ctx.account.last_equity.filter(|e| e.is_positive()) {
                 if peak > ctx.account.equity {
-                    if let Ok(dd_usd) = peak.checked_sub(ctx.account.equity) {
-                        if let Ok(dd_pct) = dd_usd.checked_div(peak) {
-                            if dd_pct >= ctx.config.max_drawdown_pct {
-                                record(
-                                    "max_drawdown_pct",
-                                    false,
-                                    format!(
-                                        "account drawdown ({dd_pct}) breached max_drawdown_pct ({})",
-                                        ctx.config.max_drawdown_pct
-                                    ),
-                                );
-                            }
+                    match peak.checked_sub(ctx.account.equity).and_then(|dd| dd.checked_div(peak)) {
+                        Ok(dd_pct) if dd_pct >= ctx.config.max_drawdown_pct => {
+                            record("max_drawdown_pct", false, format!("account drawdown ({dd_pct}) breached max_drawdown_pct ({})", ctx.config.max_drawdown_pct));
                         }
+                        Ok(_) => {}
+                        Err(_) => record("max_drawdown_pct", false, "account drawdown calculation overflow (fail-closed)".to_string()),
                     }
                 }
             }
@@ -2105,30 +2101,23 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
 
                 // Single-position concentration (canonical BRK.B <-> BRK-B aggregation for BOTH
                 // opening long orders AND opening/increasing short equity positions!)
-                if (order.side == OrderSide::Buy || asset_class == AssetClass::UsEquity)
-                    && ctx.account.equity.is_positive()
+                if ctx.config.max_single_position_pct.is_negative()
+                    || ctx.config.max_single_position_pct > FixedDecimal::ONE
+                {
+                    record("max_single_position_pct", false, format!("invalid max_single_position_pct ({}) outside [0, 1] fails closed", ctx.config.max_single_position_pct));
+                } else if (order.side == OrderSide::Buy || asset_class == AssetClass::UsEquity)
                     && ctx.config.max_single_position_pct.is_positive()
                 {
-                    let existing_mv =
-                        existing_position_notional_for_symbol(&ctx.positions, &canonical_symbol);
-                    if let Ok(projected_mv) = existing_mv.checked_add(notional) {
-                        if let Ok(pct) = projected_mv.checked_div(ctx.account.equity) {
-                            if pct > ctx.config.max_single_position_pct {
-                                record(
-                                    "max_single_position_pct",
-                                    false,
-                                    format!(
-                                        "projected position concentration ({pct}) exceeds max_single_position_pct ({})",
-                                        ctx.config.max_single_position_pct
-                                    ),
-                                );
-                            } else {
-                                record(
-                                    "max_single_position_pct",
-                                    true,
-                                    format!("projected concentration ({pct}) within cap"),
-                                );
+                    if !ctx.account.equity.is_positive() {
+                        record("max_single_position_pct", false, format!("account equity ({}) must be positive to evaluate position concentration", ctx.account.equity));
+                    } else {
+                        let existing_mv = existing_position_notional_for_symbol(&ctx.positions, &canonical_symbol);
+                        match existing_mv.checked_add(notional).and_then(|mv| mv.checked_div(ctx.account.equity)) {
+                            Ok(pct) if pct > ctx.config.max_single_position_pct => {
+                                record("max_single_position_pct", false, format!("projected position concentration ({pct}) exceeds max_single_position_pct ({})", ctx.config.max_single_position_pct));
                             }
+                            Ok(pct) => record("max_single_position_pct", true, format!("projected concentration ({pct}) within cap")),
+                            Err(_) => record("max_single_position_pct", false, "position concentration calculation overflow (fail-closed)".to_string()),
                         }
                     }
                 }

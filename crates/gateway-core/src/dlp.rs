@@ -145,9 +145,9 @@ fn redaction_rules() -> &'static [RedactionRule] {
                 .unwrap(),
                 replacement: "${1}[REDACTED]",
             },
-            // URL embedded userinfo credentials (https://user:pass@host)
+            // URL embedded userinfo credentials (https://user:pass@host, wss://user:pass@host)
             RedactionRule {
-                re: Regex::new(r"(https?://)([^/\s@:]+):([^/\s@]+)@").unwrap(),
+                re: Regex::new(r"((?:https?|wss?)://)([^/\s@:]+):([^/\s@]+)@").unwrap(),
                 replacement: "${1}[REDACTED]@",
             },
             // Sensitive URL query parameters
@@ -158,10 +158,10 @@ fn redaction_rules() -> &'static [RedactionRule] {
                 .unwrap(),
                 replacement: "${1}[REDACTED]",
             },
-            // Sensitive JSON key-value pairs (e.g. "api_key": "...", "access_token": "...")
+            // Sensitive JSON/quoted header key-value pairs (e.g. "api_key": "...", "apca-api-secret-key": "...")
             RedactionRule {
                 re: Regex::new(
-                    r#"(?i)("(?:api_key|api_secret|secret_key|access_token|refresh_token|private_key|private_key_b64|password|client_secret|authorization)"\s*:\s*")([^"]*)(")"#,
+                    r#"(?i)("(?:api_key|api_secret|secret_key|access_token|refresh_token|private_key|private_key_b64|password|passphrase|client_secret|authorization|token|auth_token|webhook_secret|vault_key|apca-api-key-id|apca-api-secret-key|x-api-key|x-signature|x-quant-gateway-token)"\s*:\s*")([^"]*)(")"#,
                 )
                 .unwrap(),
                 replacement: "${1}[REDACTED]${3}",

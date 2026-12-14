@@ -1,5 +1,5 @@
 //! End-to-end integration tests for mandatory broker-native bracket protection on entry
-//! (`require_bracket_on_entry: true` default) against both PaperSim and mock Alpaca Trading API v2.
+//! (`require_bracket_on_entry: true` default) against both PaperSim and loopback Alpaca Trading API v2.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -21,12 +21,12 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 #[derive(Default)]
-struct MockAlpacaState {
+struct LoopbackAlpacaState {
     submitted_orders: Vec<Value>,
 }
 
-async fn spawn_mock_alpaca_server() -> (String, Arc<Mutex<MockAlpacaState>>) {
-    let st = Arc::new(Mutex::new(MockAlpacaState::default()));
+async fn spawn_loopback_alpaca_server() -> (String, Arc<Mutex<LoopbackAlpacaState>>) {
+    let st = Arc::new(Mutex::new(LoopbackAlpacaState::default()));
     let app = Router::new()
         .route(
             "/v2/account",
@@ -87,7 +87,7 @@ async fn spawn_mock_alpaca_server() -> (String, Arc<Mutex<MockAlpacaState>>) {
                 Json(json!({
                     "symbol": sym,
                     "class": if is_opt { "us_option" } else { "us_equity" },
-                    "name": "Mock Asset",
+                    "name": "Loopback Asset",
                     "exchange": "NASDAQ",
                     "status": "active",
                     "tradable": true,
@@ -110,7 +110,7 @@ async fn spawn_mock_alpaca_server() -> (String, Arc<Mutex<MockAlpacaState>>) {
         .route(
             "/v2/orders",
             get(|| async { Json(json!([])) }).post(
-                |State(state): State<Arc<Mutex<MockAlpacaState>>>, Json(body): Json<Value>| async move {
+                |State(state): State<Arc<Mutex<LoopbackAlpacaState>>>, Json(body): Json<Value>| async move {
                     let mut guard = state.lock().await;
                     guard.submitted_orders.push(body.clone());
                     let idx = guard.submitted_orders.len();
@@ -149,7 +149,7 @@ async fn spawn_mock_alpaca_server() -> (String, Arc<Mutex<MockAlpacaState>>) {
 #[tokio::test]
 async fn alpaca_mandatory_bracket_on_entry_default_blocks_naked_and_serializes_gtc_bracket() {
     let dir = tempdir().unwrap();
-    let (alpaca_url, alpaca_state) = spawn_mock_alpaca_server().await;
+    let (alpaca_url, alpaca_state) = spawn_loopback_alpaca_server().await;
 
     let creds = AlpacaCredentials::new(
         ExecutionEnvironment::Paper,

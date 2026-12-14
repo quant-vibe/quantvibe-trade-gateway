@@ -200,7 +200,11 @@ fn check_auth_token(state: &GatewayState, headers: &HeaderMap) -> Result<(), Res
     };
     let expected = expected_secret.expose_secret().trim();
     if expected.is_empty() {
-        return Ok(());
+        return Err(simple_error_response(
+            StatusCode::UNAUTHORIZED,
+            "auth_error",
+            "gateway auth token is misconfigured (empty)",
+        ));
     }
 
     let mut candidate: Option<&str> = None;
@@ -422,36 +426,40 @@ async fn submit_order_checked_locked(
     let plugin = state.registry.resolve(target_plugin)?;
     let plugin_meta = plugin.metadata();
 
-    // 1. Idempotent client_order_id replay check (local ledger, Stage B queue, and broker lookup).
-    if let Some(existing) = state
-        .idempotency
-        .lock()
-        .await
-        .get(&plugin_meta.id, &req.client_order_id)
-        .cloned()
-    {
-        return Ok(CheckedOrderSubmission::IdempotentReplay(existing));
-    }
-    if !operator_approved {
-        if let Some(existing_pending) =
-            state.find_pending_approval_by_client_id(&plugin_meta.id, &req.client_order_id)
+    // 1. Idempotent client_order_id replay check (only after syntax validation so malformed or
+    //    injection IDs never reach broker lookup, and whitespace-padded IDs normalize canonically).
+    let validated_cid = gateway_core::validate_client_order_id(&req.client_order_id).ok();
+    if let Some(ref clean_cid) = validated_cid {
+        if let Some(existing) = state
+            .idempotency
+            .lock()
+            .await
+            .get(&plugin_meta.id, clean_cid)
+            .cloned()
         {
-            return Ok(CheckedOrderSubmission::PendingApproval(Box::new(
-                existing_pending,
-            )));
-        }
-    }
-    match plugin.get_order_by_client_id(&req.client_order_id).await {
-        Ok(Some(existing)) => {
-            state.idempotency.lock().await.record(
-                &plugin_meta.id,
-                &req.client_order_id,
-                existing.clone(),
-            );
             return Ok(CheckedOrderSubmission::IdempotentReplay(existing));
         }
-        Ok(None) | Err(GatewayError::NotFound(_)) => {}
-        Err(e) => return Err(e),
+        if !operator_approved {
+            if let Some(existing_pending) =
+                state.find_pending_approval_by_client_id(&plugin_meta.id, clean_cid)
+            {
+                return Ok(CheckedOrderSubmission::PendingApproval(Box::new(
+                    existing_pending,
+                )));
+            }
+        }
+        match plugin.get_order_by_client_id(clean_cid).await {
+            Ok(Some(existing)) => {
+                state
+                    .idempotency
+                    .lock()
+                    .await
+                    .record(&plugin_meta.id, clean_cid, existing.clone());
+                return Ok(CheckedOrderSubmission::IdempotentReplay(existing));
+            }
+            Ok(None) | Err(GatewayError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
     }
 
     // 2. Gather live broker context for Layer 1 Common Policy + Layer 2 Broker Validation.
@@ -666,9 +674,12 @@ async fn submit_order_checked_locked(
         }) => {
             let order = *order;
             state.increment_orders_today().await;
+            let cid_key = validated_cid
+                .as_deref()
+                .unwrap_or(&req.client_order_id);
             state.idempotency.lock().await.record(
                 &plugin_meta.id,
-                &req.client_order_id,
+                cid_key,
                 order.clone(),
             );
             {
