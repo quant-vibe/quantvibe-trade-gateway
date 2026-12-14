@@ -1,6 +1,11 @@
 //! Async native Alpaca Trading API v2 client implementing [`BrokerPlugin`] by delegating
 //! HTTP transport, authentication, error redaction, and endpoint calls to [`alpaca_markets::AlpacaClient`].
 
+use crate::bracket_recovery::{
+    backfill_parent_order_ids, collect_orphan_bracket_symbols, collect_recovered_bracket_legs,
+    is_raw_bracket_parent_wire, scan_open_order_tree, symbol_needs_crowding_retry, OpenOrderScan,
+    CLOSED_BRACKET_RECOVERY_LIMIT, CLOSED_BRACKET_SYMBOL_CHUNK,
+};
 use crate::config::{to_alpaca_env, AlpacaPluginConfig};
 use crate::wire::{
     build_alpaca_create_order_wire, build_alpaca_replace_order_wire, map_alpaca_account,
@@ -184,6 +189,83 @@ impl AlpacaPlugin {
         }
         out
     }
+    async fn fetch_closed_bracket_batch(
+        &self,
+        symbols: &[String],
+        orders: &mut Vec<Order>,
+        scan: &mut OpenOrderScan,
+        parent_backfills: &mut BTreeMap<String, String>,
+    ) -> Result<usize, GatewayError> {
+        let secrets = self.secrets();
+        let closed_params = ListOrdersParams {
+            status: QueryOrderStatus::Closed,
+            limit: CLOSED_BRACKET_RECOVERY_LIMIT,
+            after: None,
+            until: None,
+            direction: Some("desc".to_string()),
+            nested: true,
+            symbols: symbols.to_vec(),
+        };
+        let raw_closed = self
+            .client
+            .list_orders(&closed_params)
+            .await
+            .map_err(|e| map_alpaca_error(e, &secrets))?;
+        let raw_len = raw_closed.len();
+        let closed_parents = raw_closed
+            .into_iter()
+            .filter(is_raw_bracket_parent_wire)
+            .map(|w| map_alpaca_order(w, &self.config.plugin_id))
+            .collect::<Result<Vec<_>, _>>()?;
+        orders.extend(collect_recovered_bracket_legs(
+            closed_parents,
+            scan,
+            parent_backfills,
+        ));
+        Ok(raw_len)
+    }
+
+    /// Recover active `held` bracket legs that Alpaca omits from `GET /v2/orders?status=open`
+    /// once the entry parent order has reached `filled` and moved under `status=closed`.
+    async fn recover_held_bracket_legs(&self, orders: &mut Vec<Order>) -> Result<(), GatewayError> {
+        let mut scan = OpenOrderScan::default();
+        for ord in orders.iter() {
+            scan_open_order_tree(ord, false, &mut scan);
+        }
+        let orphan_syms = collect_orphan_bracket_symbols(&scan);
+        if orphan_syms.is_empty() {
+            return Ok(());
+        }
+
+        let mut parent_backfills = BTreeMap::new();
+        for chunk in orphan_syms.chunks(CLOSED_BRACKET_SYMBOL_CHUNK) {
+            let raw_len = self
+                .fetch_closed_bracket_batch(chunk, orders, &mut scan, &mut parent_backfills)
+                .await?;
+            // If a multi-symbol page hit the 500-order cap, retry any symbol whose detached legs
+            // remain uncovered individually so one high-churn ticker cannot crowd out siblings or
+            // second brackets on the same symbol.
+            if raw_len >= usize::from(CLOSED_BRACKET_RECOVERY_LIMIT) && chunk.len() > 1 {
+                for sym in chunk {
+                    if symbol_needs_crowding_retry(&scan, sym) {
+                        self.fetch_closed_bracket_batch(
+                            std::slice::from_ref(sym),
+                            orders,
+                            &mut scan,
+                            &mut parent_backfills,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+        if !parent_backfills.is_empty() {
+            for ord in orders.iter_mut() {
+                backfill_parent_order_ids(ord, &parent_backfills);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -359,9 +441,14 @@ impl BrokerPlugin for AlpacaPlugin {
             .list_orders(&params)
             .await
             .map_err(|e| map_alpaca_error(e, &secrets))?;
-        raw.into_iter()
+        let mut orders: Vec<Order> = raw
+            .into_iter()
             .map(|w| map_alpaca_order(w, &self.config.plugin_id))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        if status == QueryOrderStatus::Open {
+            self.recover_held_bracket_legs(&mut orders).await?;
+        }
+        Ok(orders)
     }
 
     async fn list_fills(&self, filter: &FillFilter) -> Result<Vec<Fill>, GatewayError> {

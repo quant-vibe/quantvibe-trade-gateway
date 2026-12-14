@@ -4,10 +4,12 @@
 //! and `wasm32-unknown-unknown` (`--no-default-features`, stateless wire builders, response
 //! decoders, `BRK.B` normalization, and broker-layer validation for Cloudflare Workers).
 
-pub mod config;
-pub mod wire;
+#[cfg(feature = "native")]
+mod bracket_recovery;
 #[cfg(feature = "native")]
 pub mod client;
+pub mod config;
+pub mod wire;
 
 #[cfg(feature = "native")]
 pub use client::AlpacaPlugin;
