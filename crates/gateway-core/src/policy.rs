@@ -567,6 +567,20 @@ fn consume_covered_call_shares(
     Ok(remaining)
 }
 
+fn is_explicit_closing_order(ord: &Order) -> bool {
+    (matches!(ord.position_intent, Some(PositionIntent::SellToClose)) && ord.side == OrderSide::Sell)
+        || (matches!(ord.position_intent, Some(PositionIntent::BuyToClose)) && ord.side == OrderSide::Buy)
+}
+
+fn position_unit_mark_price(positions: &[Position], ord: &Order) -> Option<FixedDecimal> {
+    let target_key = canonical_position_net_key(&ord.asset_class, &ord.symbol);
+    positions
+        .iter()
+        .find(|p| canonical_position_net_key(&p.asset_class, &p.symbol) == target_key)
+        .map(|p| p.current_price)
+        .filter(|px| px.is_positive())
+}
+
 /// Compute total deployed capital in fixed-point USD across open `positions` (long market value,
 /// short non-option gross notional, and uncovered short-option collateral without double-counting
 /// covered-call equity shares) plus non-terminal opening `open_orders`.
@@ -732,17 +746,27 @@ pub fn compute_current_invested_usd(
                         .strike
                         .checked_mul(uncovered)
                         .map_err(|_| format!("open order {} call collateral overflow", ord.id))?;
-                    let px = ord.limit_price.or(ord.stop_price).ok_or_else(|| {
-                        format!(
+                    let px_opt = ord.limit_price.or(ord.stop_price).or_else(|| {
+                        if is_explicit_closing_order(ord) {
+                            position_unit_mark_price(positions, ord)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(px) = px_opt {
+                        let prem = px
+                            .abs()
+                            .and_then(|v| v.checked_mul(shares_equiv))
+                            .map_err(|_| format!("open order {} call premium overflow", ord.id))?;
+                        strike_col.max_val(prem)
+                    } else if is_explicit_closing_order(ord) {
+                        FixedDecimal::ZERO
+                    } else {
+                        return Err(format!(
                             "pending uncovered short call order {} lacks limit/stop price for target_invested_cap_usd check",
                             ord.id
-                        )
-                    })?;
-                    let prem = px
-                        .abs()
-                        .and_then(|v| v.checked_mul(shares_equiv))
-                        .map_err(|_| format!("open order {} call premium overflow", ord.id))?;
-                    strike_col.max_val(prem)
+                        ));
+                    }
                 } else {
                     FixedDecimal::ZERO
                 }
@@ -769,7 +793,16 @@ pub fn compute_current_invested_usd(
             }
         } else if let (Some(q), Some(px)) = (
             opening_qty,
-            ord.limit_price.or(ord.stop_price).or(ord.filled_avg_price),
+            ord.limit_price
+                .or(ord.stop_price)
+                .or(ord.filled_avg_price)
+                .or_else(|| {
+                    if is_explicit_closing_order(ord) {
+                        position_unit_mark_price(positions, ord)
+                    } else {
+                        None
+                    }
+                }),
         ) {
             let mult = if ord.asset_class == AssetClass::UsOption {
                 FixedDecimal::HUNDRED
@@ -782,6 +815,10 @@ pub fn compute_current_invested_usd(
             )
             .and_then(|v| v.checked_mul(mult))
             .map_err(|_| format!("open order {} notional overflow", ord.id))?
+        } else if opening_qty.is_some() && is_explicit_closing_order(ord) {
+            // Unpriced Market/TrailingStop explicit closing order whose position already snapped
+            // to zero or lacks a live mark must not wedge the entire account.
+            FixedDecimal::ZERO
         } else {
             return Err(format!(
                 "pending opening order {} lacks notional/price for target_invested_cap_usd check",
@@ -3708,5 +3745,57 @@ mod tests {
             compute_current_invested_usd(&held_10, &oco_sells, None).unwrap(),
             FixedDecimal::from_i64(1_000).unwrap()
         );
+
+        // 5. Unpriced Market/TrailingStop explicit closing orders (e.g. stale position qty or
+        //    already snapped to zero) never wedge unrelated orders on target_invested_cap_usd,
+        //    while unpriced opening orders remain strictly rejected.
+        let unpriced_sell_close_overshoot = make_ord(
+            "close-mkt-1",
+            "AAPL",
+            AssetClass::UsEquity,
+            OrderSide::Sell,
+            11,
+            None,
+            Some(PositionIntent::SellToClose),
+            None,
+        );
+        assert_eq!(
+            compute_current_invested_usd(
+                &held_10,
+                std::slice::from_ref(&unpriced_sell_close_overshoot),
+                None
+            )
+            .unwrap(),
+            FixedDecimal::from_i64(1_100).unwrap()
+        );
+        assert_eq!(
+            compute_current_invested_usd(&[], &[unpriced_sell_close_overshoot], None).unwrap(),
+            FixedDecimal::ZERO
+        );
+        let unpriced_buy_close = make_ord(
+            "close-mkt-short",
+            "MSFT",
+            AssetClass::UsEquity,
+            OrderSide::Buy,
+            5,
+            None,
+            Some(PositionIntent::BuyToClose),
+            None,
+        );
+        assert_eq!(
+            compute_current_invested_usd(&[], &[unpriced_buy_close], None).unwrap(),
+            FixedDecimal::ZERO
+        );
+        let unpriced_open_buy = make_ord(
+            "open-mkt-buy",
+            "MSFT",
+            AssetClass::UsEquity,
+            OrderSide::Buy,
+            5,
+            None,
+            Some(PositionIntent::BuyToOpen),
+            None,
+        );
+        assert!(compute_current_invested_usd(&[], &[unpriced_open_buy], None).is_err());
     }
 }

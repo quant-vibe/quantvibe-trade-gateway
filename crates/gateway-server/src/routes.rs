@@ -520,14 +520,24 @@ async fn submit_order_checked_locked(
     } else {
         Vec::new()
     };
+    // Determine whether this is a simple opening order carrying a gateway-managed exit plan
+    // (options, non-bracket brokers, or simple entries with AI target/stop prices).
+    let needs_gateway_exit_plan = req.order_class == gateway_core::OrderClass::Simple
+        && req.side == gateway_core::OrderSide::Buy
+        && !matches!(
+            req.position_intent,
+            Some(gateway_core::PositionIntent::BuyToClose | gateway_core::PositionIntent::SellToClose)
+        )
+        && (req.take_profit.is_some() || req.stop_loss.is_some());
+
     // On broker plugins that do not support native atomic brackets (e.g. Robinhood), permit
-    // opening simple orders when either gateway-managed exit targets are attached OR programmatic
-    // fill callbacks are registered so exits are armed automatically upon fill.
+    // opening simple orders ONLY when gateway write-ahead exit arming applies (`Buy` entry)
+    // or programmatic fill callbacks are registered on a `Buy` opening order so exits arm on fill.
+    // Short `Simple` opening entries fail closed until short write-ahead exit plans are supported.
     if effective_policy.require_bracket_on_entry
         && !plugin_meta.capabilities.supports_bracket_orders
-        && (req.take_profit.is_some()
-            || req.stop_loss.is_some()
-            || state.fill_callbacks.has_callbacks())
+        && (needs_gateway_exit_plan
+            || (req.side == gateway_core::OrderSide::Buy && state.fill_callbacks.has_callbacks()))
     {
         effective_policy.require_bracket_on_entry = false;
     }
@@ -548,16 +558,6 @@ async fn submit_order_checked_locked(
         exclude_order_id: None,
         wash_sale_cooldowns,
     };
-
-    // Determine whether this is a simple opening order carrying a gateway-managed exit plan
-    // (options, non-bracket brokers, or simple entries with AI target/stop prices).
-    let needs_gateway_exit_plan = req.order_class == gateway_core::OrderClass::Simple
-        && req.side == gateway_core::OrderSide::Buy
-        && !matches!(
-            req.position_intent,
-            Some(gateway_core::PositionIntent::BuyToClose | gateway_core::PositionIntent::SellToClose)
-        )
-        && (req.take_profit.is_some() || req.stop_loss.is_some());
 
     let mut write_ahead_plan: Option<GatewayPendingExitPlan> = None;
 
