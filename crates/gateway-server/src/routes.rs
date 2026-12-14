@@ -821,10 +821,15 @@ async fn replace_order_checked(
             Err(e) => return Err(e),
         },
     };
-    let open_orders_for_guard: Vec<Order> = open_orders_raw
+    let mut open_orders_for_guard: Vec<Order> = open_orders_raw
         .into_iter()
         .filter(|o| !o.status.is_terminal())
         .collect();
+    if !existing.status.is_terminal()
+        && find_order_recursive(&open_orders_for_guard, clean_id).is_none()
+    {
+        open_orders_for_guard.push(existing.clone());
+    }
 
     let effective_req = build_effective_replaced_order_request_with_open_orders(
         &existing,

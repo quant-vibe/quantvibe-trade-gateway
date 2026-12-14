@@ -400,7 +400,7 @@ fn oco_group_id(order: &Order) -> Option<&str> {
 /// legs sharing a non-empty `parent_order_id` (bracket/OCO exits) do not double-consume it.
 struct OpenOrderNetter {
     remaining_qty: std::collections::BTreeMap<String, FixedDecimal>,
-    oco_closed_max: std::collections::BTreeMap<(String, String, u8), FixedDecimal>,
+    oco_seen_max: std::collections::BTreeMap<(String, String, u8), FixedDecimal>,
 }
 
 impl OpenOrderNetter {
@@ -416,7 +416,7 @@ impl OpenOrderNetter {
         }
         Self {
             remaining_qty,
-            oco_closed_max: std::collections::BTreeMap::new(),
+            oco_seen_max: std::collections::BTreeMap::new(),
         }
     }
 
@@ -445,14 +445,14 @@ impl OpenOrderNetter {
             OrderSide::Sell => 1u8,
         };
         let parent_key = oco_group_id(ord).map(|pid| (pid.to_string(), sym_key.clone(), side_disc));
-        let prev_oco_covered = parent_key
+        let prev_oco_seen = parent_key
             .as_ref()
-            .and_then(|k| self.oco_closed_max.get(k).copied())
+            .and_then(|k| self.oco_seen_max.get(k).copied())
             .unwrap_or(FixedDecimal::ZERO);
-        if rem_qty <= prev_oco_covered {
+        if rem_qty <= prev_oco_seen {
             return FixedDecimal::ZERO;
         }
-        let incremental = rem_qty.checked_sub(prev_oco_covered).unwrap_or(rem_qty);
+        let incremental = rem_qty.checked_sub(prev_oco_seen).unwrap_or(rem_qty);
 
         let held = self
             .remaining_qty
@@ -482,8 +482,7 @@ impl OpenOrderNetter {
         };
 
         if let Some(k) = parent_key {
-            let updated = prev_oco_covered.saturating_add(newly_closed);
-            self.oco_closed_max.insert(k, updated);
+            self.oco_seen_max.insert(k, prev_oco_seen.max_val(rem_qty));
         }
 
         incremental
@@ -527,7 +526,10 @@ fn encumbered_short_call_shares(
         if ord.status.is_terminal() {
             continue;
         }
-        if exclude_order_id.is_some_and(|ex| !ex.is_empty() && ex == ord.id) {
+        if exclude_order_id
+            .map(str::trim)
+            .is_some_and(|ex| !ex.is_empty() && ex == ord.id.trim())
+        {
             continue;
         }
         if ord.asset_class != AssetClass::UsOption || ord.side != OrderSide::Sell {
@@ -622,6 +624,42 @@ fn position_unit_mark_price(positions: &[Position], ord: &Order) -> Option<Fixed
         .next()
 }
 
+fn find_excluded_oco_group(
+    orders: &[Order],
+    excluded_id: &str,
+    target_key: &str,
+    side: OrderSide,
+    inherited_parent_id: Option<&str>,
+) -> Option<String> {
+    for ord in orders {
+        let ord_id = ord.id.trim();
+        if ord_id == excluded_id
+            && ord.side == side
+            && canonical_position_net_key(&ord.asset_class, &ord.symbol) == target_key
+        {
+            return ord
+                .parent_order_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(inherited_parent_id)
+                .or_else(|| oco_group_id(ord))
+                .map(str::to_string);
+        }
+        if !ord.legs.is_empty() {
+            let next_parent = (!ord_id.is_empty())
+                .then_some(ord_id)
+                .or(inherited_parent_id);
+            if let Some(found) =
+                find_excluded_oco_group(&ord.legs, excluded_id, target_key, side, next_parent)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Total non-terminal open closing quantity on `open_orders` matching `(asset_class, symbol, side)`,
 /// excluding `exclude_order_id` and deduplicating OCO/bracket siblings sharing a `parent_order_id`.
 fn sibling_deduped_open_closing_qty(
@@ -633,18 +671,8 @@ fn sibling_deduped_open_closing_qty(
 ) -> FixedDecimal {
     let target_key = canonical_position_net_key(asset_class, symbol);
     let excluded_id = exclude_order_id.map(str::trim).filter(|s| !s.is_empty());
-    let excluded_parent = excluded_id.and_then(|ex| {
-        open_orders.iter().find_map(|ord| {
-            if ord.id == ex
-                && ord.side == side
-                && canonical_position_net_key(&ord.asset_class, &ord.symbol) == target_key
-            {
-                oco_group_id(ord).map(str::to_string)
-            } else {
-                None
-            }
-        })
-    });
+    let excluded_parent = excluded_id
+        .and_then(|ex| find_excluded_oco_group(open_orders, ex, &target_key, side, None));
 
     let mut unlinked = FixedDecimal::ZERO;
     let mut by_parent: std::collections::BTreeMap<String, FixedDecimal> =
@@ -653,7 +681,7 @@ fn sibling_deduped_open_closing_qty(
         if ord.status.is_terminal() || ord.side != side {
             continue;
         }
-        if excluded_id.is_some_and(|ex| ex == ord.id) {
+        if excluded_id.is_some_and(|ex| ex == ord.id.trim()) {
             continue;
         }
         if matches!(
@@ -737,7 +765,7 @@ fn existing_exposure_for_underlying_root(
         open_orders,
         exclude_order_id,
         Some((asset_class, canonical_symbol)),
-        false,
+        true,
     )
 }
 
@@ -801,16 +829,6 @@ fn compute_invested_usd_impl(
                 .and_then(|v| v.checked_mul(mult))
                 .map_err(|_| format!("position {} notional overflow", pos.symbol))?
         };
-        if !abs_mv.is_positive() {
-            if fail_closed_on_missing_pos_mark {
-                return Err(format!(
-                    "position {} lacks positive market_value or current_price for target_invested_cap_usd check",
-                    pos.symbol
-                ));
-            }
-            continue;
-        }
-
         if pos.asset_class == AssetClass::UsOption && pos.qty.is_negative() {
             let parsed = parse_occ_option_symbol(&pos.symbol).map_err(|_| {
                 format!(
@@ -837,6 +855,15 @@ fn compute_invested_usd_impl(
                 short_call_positions.push((parsed, shares_equiv, abs_mv, &pos.symbol));
             }
         } else {
+            if !abs_mv.is_positive() {
+                if fail_closed_on_missing_pos_mark {
+                    return Err(format!(
+                        "position {} lacks positive market_value or current_price for exposure/cap check",
+                        pos.symbol
+                    ));
+                }
+                continue;
+            }
             total = total
                 .checked_add(abs_mv)
                 .map_err(|_| "total deployed capital overflow".to_string())?;
@@ -867,7 +894,10 @@ fn compute_invested_usd_impl(
         if ord.status.is_terminal() || !matches_target(&ord.symbol, &ord.asset_class) {
             continue;
         }
-        if exclude_order_id.is_some_and(|ex| !ex.is_empty() && ex == ord.id) {
+        if exclude_order_id
+            .map(str::trim)
+            .is_some_and(|ex| !ex.is_empty() && ex == ord.id.trim())
+        {
             continue;
         }
         let opening_qty = match ord.qty {
@@ -2450,7 +2480,8 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                         ctx.config.allow_short_equity, ctx.account.shorting_enabled
                     ),
                 );
-            } else if !held_shares.is_positive() && ctx.asset.as_ref().is_some_and(|a| !a.shortable)
+            } else if (!held_shares.is_positive() || qty > avail_shares)
+                && ctx.asset.as_ref().is_some_and(|a| !a.shortable)
             {
                 record(
                     "asset_shortable",
@@ -2944,18 +2975,21 @@ fn hydrate_bracket_legs_for_replace(
         return (OrderClass::Simple, None, None);
     }
 
+    let existing_id = existing.id.trim();
     let mut tp: Option<TakeProfitSpec> = None;
     let mut sl: Option<StopLossSpec> = None;
     let detached = open_orders.iter().filter(|ord| {
         !ord.status.is_terminal()
-            && ord.id != existing.id
-            && ord.parent_order_id.as_deref() == Some(existing.id.as_str())
+            && ord.id.trim() != existing_id
+            && ord.parent_order_id.as_deref().map(str::trim) == Some(existing_id)
             && ord.side != existing.side
     });
     for leg in existing
         .legs
         .iter()
-        .filter(|l| !l.status.is_terminal())
+        .filter(|l| {
+            !l.status.is_terminal() && l.id.trim() != existing_id && l.side != existing.side
+        })
         .chain(detached)
     {
         match leg.order_type {
@@ -2984,10 +3018,9 @@ fn hydrate_bracket_legs_for_replace(
         }
     }
 
-    if let (Some(tp_spec), Some(sl_spec)) = (tp, sl) {
-        (OrderClass::Bracket, Some(tp_spec), Some(sl_spec))
-    } else {
-        (OrderClass::Simple, None, None)
+    match (tp, sl) {
+        (Some(tp_spec), Some(sl_spec)) => (OrderClass::Bracket, Some(tp_spec), Some(sl_spec)),
+        (tp_opt, sl_opt) => (OrderClass::Simple, tp_opt, sl_opt),
     }
 }
 

@@ -40,21 +40,21 @@ async fn spawn_alpaca_bracket_server() -> String {
                 }),
             )
             .route("/v2/positions", get(|| async { Json(json!([])) }))
-        .route(
-            "/v2/clock",
-            get(|| async {
-                Json(json!({
-                    "timestamp": "2026-12-14T16:00:00-05:00",
-                    "is_open": true,
-                    "next_open": "2026-12-15T09:30:00-05:00",
-                    "next_close": "2026-12-14T16:00:00-05:00"
-                }))
-            }),
-        )
-        .route(
-            "/v2/account/activities/FILL",
-            get(|| async { Json(json!([])) }),
-        )
+            .route(
+                "/v2/clock",
+                get(|| async {
+                    Json(json!({
+                        "timestamp": "2026-12-14T16:00:00-05:00",
+                        "is_open": true,
+                        "next_open": "2026-12-15T09:30:00-05:00",
+                        "next_close": "2026-12-14T16:00:00-05:00"
+                    }))
+                }),
+            )
+            .route(
+                "/v2/account/activities/FILL",
+                get(|| async { Json(json!([])) }),
+            )
             .route(
                 "/v2/assets/{symbol}",
                 get(
@@ -299,4 +299,197 @@ async fn item6_and_8b_bracket_replace_hydration_and_cancel_live_locks_validation
         Some(PluginRpcResponsePayload::Error(ref err))
             if err.http_status == 403 && err.error_code == "live_execution_locked"
     ));
+}
+
+#[tokio::test]
+async fn nested_alpaca_oco_child_leg_replace_succeeds_via_list_and_get_order_fallback() {
+    for nested_in_list in [true, false] {
+        let oco_child = json!({
+            "id": "oco-c",
+            "client_order_id": "cid-oco-c",
+            "symbol": "AAPL",
+            "asset_class": "us_equity",
+            "side": "sell",
+            "type": "stop",
+            "order_class": "oco",
+            "time_in_force": "gtc",
+            "qty": "10",
+            "filled_qty": "0",
+            "stop_price": "140.00",
+            "parent_order_id": "oco-p",
+            "status": "held",
+            "legs": []
+        });
+        let oco_parent = json!({
+            "id": "oco-p",
+            "client_order_id": "cid-oco-p",
+            "symbol": "AAPL",
+            "asset_class": "us_equity",
+            "side": "sell",
+            "type": "limit",
+            "order_class": "oco",
+            "time_in_force": "gtc",
+            "qty": "10",
+            "filled_qty": "0",
+            "limit_price": "170.00",
+            "status": "new",
+            "legs": if nested_in_list { vec![oco_child.clone()] } else { Vec::new() }
+        });
+        let child_for_all = oco_child.clone();
+        let child_for_patch = oco_child.clone();
+        let app = Router::new()
+            .route(
+                "/v2/account",
+                get(|| async {
+                    Json(json!({
+                        "id": "acct-oco",
+                        "account_number": "PA99887766",
+                        "status": "ACTIVE",
+                        "currency": "USD",
+                        "cash": "50000.00",
+                        "buying_power": "50000.00",
+                        "equity": "50000.00",
+                        "last_equity": "50000.00",
+                        "options_trading_level": 2,
+                        "shorting_enabled": false
+                    }))
+                }),
+            )
+            .route(
+                "/v2/positions",
+                get(|| async {
+                    Json(json!([{
+                        "symbol": "AAPL",
+                        "asset_class": "us_equity",
+                        "qty": "10",
+                        "market_value": "1500.00",
+                        "cost_basis": "1450.00",
+                        "unrealized_pl": "50.00",
+                        "avg_entry_price": "145.00",
+                        "current_price": "150.00"
+                    }]))
+                }),
+            )
+            .route(
+                "/v2/clock",
+                get(|| async {
+                    Json(json!({
+                        "timestamp": "2026-12-14T11:00:00-05:00",
+                        "is_open": true,
+                        "next_open": "2026-12-15T09:30:00-05:00",
+                        "next_close": "2026-12-14T16:00:00-05:00"
+                    }))
+                }),
+            )
+            .route(
+                "/v2/account/activities/FILL",
+                get(|| async { Json(json!([])) }),
+            )
+            .route(
+                "/v2/assets/{symbol}",
+                get(
+                    |axum::extract::Path(sym): axum::extract::Path<String>| async move {
+                        Json(json!({
+                            "symbol": sym,
+                            "class": "us_equity",
+                            "name": "Apple Inc",
+                            "exchange": "NASDAQ",
+                            "status": "active",
+                            "tradable": true,
+                            "marginable": true,
+                            "shortable": false,
+                            "easy_to_borrow": false,
+                            "fractionable": true,
+                            "overnight_tradable": true
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/v2/orders",
+                get(
+                    move |axum::extract::Query(q): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| async move {
+                        if !nested_in_list
+                            && q.get("status").map(String::as_str) == Some("all")
+                        {
+                            Json(json!([oco_parent.clone(), child_for_all.clone()]))
+                        } else {
+                            Json(json!([oco_parent.clone()]))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v2/orders/oco-c",
+                get(move || async move { Json(child_for_patch.clone()) }).patch(
+                    |Json(req): Json<Value>| async move {
+                        Json(json!({
+                            "id": "oco-c-v2",
+                            "client_order_id": req.get("client_order_id").and_then(Value::as_str).unwrap_or("cid-oco-c-v2"),
+                            "symbol": "AAPL",
+                            "asset_class": "us_equity",
+                            "side": "sell",
+                            "type": "stop",
+                            "order_class": "oco",
+                            "time_in_force": "gtc",
+                            "qty": "10",
+                            "filled_qty": "0",
+                            "stop_price": req.get("stop_price").and_then(Value::as_str).unwrap_or("145.00"),
+                            "parent_order_id": "oco-p",
+                            "status": "held",
+                            "legs": []
+                        }))
+                    },
+                ),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alp_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempdir().unwrap();
+        let creds =
+            AlpacaCredentials::new(ExecutionEnvironment::Paper, "PK_OCO", "sec_oco").unwrap();
+        let plugin = Arc::new(
+            AlpacaPlugin::new(
+                AlpacaPluginConfig::new(
+                    ExecutionEnvironment::Paper,
+                    creds,
+                    LiveSafetyLocks::default(),
+                )
+                .with_loopback_url(&alp_url),
+            )
+            .unwrap(),
+        );
+        let reg = PluginRegistry::new("alpaca");
+        reg.register(plugin).unwrap();
+        let state = GatewayState::new(
+            GatewayServerConfig::test_paper(dir.path().to_path_buf()),
+            reg,
+        )
+        .unwrap();
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_base = format!("http://{}", gw_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(gw_listener, build_router(state)).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+        let resp = http
+            .patch(format!("{gw_base}/v1/orders/oco-c"))
+            .json(&json!({ "stop_price": "145.00" }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.text().await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "nested_in_list={nested_in_list} unexpected reject: {body}"
+        );
+    }
 }

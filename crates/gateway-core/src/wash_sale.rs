@@ -384,7 +384,9 @@ fn collect_open_orders_recursive<'a>(
     out: &mut Vec<&'a Order>,
 ) {
     for ord in orders {
-        if exclude.is_some_and(|ex| ord.id == ex || ord.parent_order_id.as_deref() == Some(ex)) {
+        if exclude.is_some_and(|ex| {
+            ord.id.trim() == ex || ord.parent_order_id.as_deref().map(str::trim) == Some(ex)
+        }) {
             continue;
         }
         if !ord.status.is_terminal() {

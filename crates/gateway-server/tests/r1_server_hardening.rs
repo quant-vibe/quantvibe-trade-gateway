@@ -40,6 +40,7 @@ struct ExchangeLedgerState {
     replaced_requests: Vec<(String, ReplaceOrderRequest)>,
     accept_replace_then_timeout_count: usize,
     zero_fresh_positions_after_cancel_count: usize,
+    fail_cid_probe_count: usize,
     seq: u64,
 }
 
@@ -357,10 +358,14 @@ impl BrokerPlugin for TestExchangePlugin {
         &self,
         client_order_id: &str,
     ) -> Result<Option<Order>, GatewayError> {
-        Ok(self
-            .inner
-            .lock()
-            .await
+        let mut st = self.inner.lock().await;
+        if st.fail_cid_probe_count > 0 {
+            st.fail_cid_probe_count -= 1;
+            return Err(GatewayError::Unavailable(
+                "cid probe unavailable".to_string(),
+            ));
+        }
+        Ok(st
             .orders
             .iter()
             .rev()
@@ -626,6 +631,119 @@ async fn item5_partial_fill_resize_persists_cid_and_adopts_on_ambiguous_timeout_
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn item5_cross_field_pending_replace_guard_dual_cid_fallthrough_and_inplace_id() {
+    let dir = tempdir().unwrap();
+    let broker = TestExchangePlugin::new("robinhood", ExecutionEnvironment::Paper, false);
+    let plugin: Arc<dyn gateway_plugin_sdk::BrokerPlugin> = broker.clone();
+    let (base, state) =
+        start_gateway_with_plugin(dir.path(), broker.clone(), ExecutionEnvironment::Paper).await;
+    let http = reqwest::Client::new();
+
+    let submit = post_simple_buy(&http, &base, "10", "cid-item5-cross", true).await;
+    assert_eq!(submit.status(), StatusCode::CREATED);
+    let entry: Order = submit.json().await.unwrap();
+    broker.fill_order(&entry.id, 10, "150.00").await;
+    broker.set_live_price("AAPL", "138.00").await;
+    poll_plugin_once(&state, &plugin).await;
+
+    let plan = state.exit_plans.lock().await.list_all()[0].clone();
+    let active_sl_id = plan.primary_exit_order_id.clone().unwrap();
+    let active_sl = broker
+        .inner
+        .lock()
+        .await
+        .orders
+        .iter()
+        .find(|o| o.id == active_sl_id)
+        .unwrap()
+        .clone();
+
+    // 1. In-place-ID replace recovery (`rep.id == active.id`): clears pending_resize_replace_cid.
+    let mut inplace_plan = plan.clone();
+    inplace_plan.pending_resize_replace_cid = Some(active_sl.client_order_id.clone());
+    state.exit_plans.lock().await.upsert(inplace_plan).unwrap();
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    let after_inplace = state.exit_plans.lock().await.list_all()[0].clone();
+    assert!(after_inplace.pending_resize_replace_cid.is_none());
+
+    // 2. Cross-field guard: pending_resize_replace_cid blocks software-stop mark-reprice!
+    broker.inner.lock().await.fail_cid_probe_count = 1;
+    let mut guard_plan = after_inplace.clone();
+    guard_plan.pending_resize_replace_cid = Some("cid-resize-inflight".to_string());
+    guard_plan.last_stop_reprice_at_utc = None;
+    state.exit_plans.lock().await.upsert(guard_plan).unwrap();
+    broker.set_live_price("AAPL", "134.00").await;
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert!(broker.inner.lock().await.replaced_requests.is_empty());
+
+    // 3. Cross-field guard: pending_stop_replace_cid blocks partial-fill resize!
+    broker.inner.lock().await.fail_cid_probe_count = 1;
+    let mut stop_guard = state.exit_plans.lock().await.list_all()[0].clone();
+    stop_guard.pending_resize_replace_cid = None;
+    stop_guard.pending_stop_replace_cid = Some("cid-stop-inflight".to_string());
+    state.exit_plans.lock().await.upsert(stop_guard).unwrap();
+    broker
+        .inner
+        .lock()
+        .await
+        .positions
+        .get_mut("AAPL")
+        .unwrap()
+        .qty = fd("4");
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    assert!(broker.inner.lock().await.replaced_requests.is_empty());
+
+    // 4. Dual-CID fallthrough in handle_canceled_primary_exit: absent stop CID probes Ok(None)
+    //    and falls through to adopt live pending_resize_replace_cid with ZERO duplicate submits!
+    let live_rep = sample_order(
+        "live-resize-ord",
+        "cid-live-resize",
+        "robinhood",
+        OrderSide::Sell,
+        OrderType::Limit,
+        OrderClass::Simple,
+        "4",
+        Some("134"),
+        None,
+    );
+    {
+        let mut st = broker.inner.lock().await;
+        let sl = st.orders.iter_mut().find(|o| o.id == active_sl_id).unwrap();
+        sl.status = OrderStatus::Canceled;
+        sl.raw_status = "canceled".to_string();
+        st.orders.push(live_rep);
+    }
+    let sells_before = broker
+        .inner
+        .lock()
+        .await
+        .submitted_wire_requests
+        .iter()
+        .filter(|r| r.side == OrderSide::Sell)
+        .count();
+    let mut dual_plan = state.exit_plans.lock().await.list_all()[0].clone();
+    dual_plan.pending_stop_replace_cid = Some("cid-absent-stop".to_string());
+    dual_plan.pending_resize_replace_cid = Some("cid-live-resize".to_string());
+    state.exit_plans.lock().await.upsert(dual_plan).unwrap();
+    reconcile_exit_plans_for_plugin(&state, &plugin).await;
+    let adopted = state.exit_plans.lock().await.list_all()[0].clone();
+    assert_eq!(
+        adopted.primary_exit_order_id.as_deref(),
+        Some("live-resize-ord")
+    );
+    assert!(adopted.pending_resize_replace_cid.is_none());
+    let sells = broker
+        .inner
+        .lock()
+        .await
+        .submitted_wire_requests
+        .iter()
+        .filter(|r| r.side == OrderSide::Sell)
+        .count();
+    assert_eq!(sells, sells_before);
 }
 
 #[allow(clippy::too_many_arguments)]
