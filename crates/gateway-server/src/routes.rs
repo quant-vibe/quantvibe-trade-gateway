@@ -3,9 +3,7 @@
 //! Approval Queue, secret-redacted Trade Alerts, k3s `/healthz` + `/readyz` probes, CSRF write
 //! fence, and active DLP error scrubbing.
 
-use crate::exit_arming::{
-    arm_exit_on_fill_event, GatewayExitPlanStatus, GatewayPendingExitPlan,
-};
+use crate::exit_arming::{arm_exit_on_fill_event, GatewayExitPlanStatus, GatewayPendingExitPlan};
 use crate::fill_watcher::{
     build_callback_event_from_instant_order, emit_fill_alert_and_dispatch, find_order_recursive,
 };
@@ -29,13 +27,12 @@ use gateway_core::proto::{
     ProtoUserTradingPreferences, CONTENT_TYPE_PROTOBUF,
 };
 use gateway_core::{
-    build_effective_replaced_order_request, evaluate_pre_trade_policy, is_occ_option_symbol,
-    ApprovalStatus, Asset, AssetClass, FillFilter, GatewayError, HealthStatus, MarketClock, Order,
-    OrderFilter, OrderRequest, OrderStatus, PendingApprovalOrder, PolicyContext, PolicyDecision,
-    ReplaceOrderRequest, SaveAlertDestinationRequest, SaveCredentialsRequest, TradeAlertKind,
-    UserTradingPreferences,
+    build_effective_replaced_order_request_with_open_orders, evaluate_pre_trade_policy,
+    is_occ_option_symbol, ApprovalStatus, Asset, AssetClass, FillFilter, GatewayError,
+    HealthStatus, MarketClock, Order, OrderClass, OrderFilter, OrderRequest, OrderStatus,
+    PendingApprovalOrder, PolicyContext, PolicyDecision, ReplaceOrderRequest,
+    SaveAlertDestinationRequest, SaveCredentialsRequest, TradeAlertKind, UserTradingPreferences,
 };
-use std::time::{Duration, Instant};
 use gateway_plugin_sdk::{
     dispatch_proto_request, enforce_no_policy_weakening, execute_approved_order_pipeline,
     execute_two_layer_order_pipeline, gateway_error_to_proto, BrokerPlugin, PipelineOutcome,
@@ -44,6 +41,7 @@ use gateway_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
 const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
@@ -121,8 +119,8 @@ fn negotiated_ok<P: prost::Message, J: Serialize>(
 }
 
 fn error_response(state: &GatewayState, headers: &HeaderMap, err: GatewayError) -> Response {
-    let status = StatusCode::from_u16(err.http_status_code())
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status =
+        StatusCode::from_u16(err.http_status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let safe_detail = state.scrub_error_text(&err.to_string());
     if wants_protobuf(headers) {
         let proto_err = ProtoGatewayRpcError {
@@ -244,7 +242,11 @@ fn check_auth_token(state: &GatewayState, headers: &HeaderMap) -> Result<(), Res
 }
 
 fn check_loopback_host_header(headers: &HeaderMap) -> Result<(), Response> {
-    let Some(raw_host) = headers.get("host").and_then(|v| v.to_str().ok()).map(str::trim) else {
+    let Some(raw_host) = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    else {
         return Ok(());
     };
     if raw_host.is_empty() {
@@ -255,9 +257,7 @@ fn check_loopback_host_header(headers: &HeaderMap) -> Result<(), Response> {
     } else {
         raw_host.split(':').next().unwrap_or("")
     };
-    if host_only.eq_ignore_ascii_case("localhost")
-        || host_only == "127.0.0.1"
-        || host_only == "::1"
+    if host_only.eq_ignore_ascii_case("localhost") || host_only == "127.0.0.1" || host_only == "::1"
     {
         return Ok(());
     }
@@ -382,7 +382,10 @@ async fn resolve_policy_clock_and_asset(
                 );
                 return Err(e);
             }
-            if matches!(e, GatewayError::Auth(_) | GatewayError::LiveExecutionLocked(_)) {
+            if matches!(
+                e,
+                GatewayError::Auth(_) | GatewayError::LiveExecutionLocked(_)
+            ) {
                 return Err(e);
             }
             let detail = format!(
@@ -526,18 +529,20 @@ async fn submit_order_checked_locked(
         && req.side == gateway_core::OrderSide::Buy
         && !matches!(
             req.position_intent,
-            Some(gateway_core::PositionIntent::BuyToClose | gateway_core::PositionIntent::SellToClose)
+            Some(
+                gateway_core::PositionIntent::BuyToClose
+                    | gateway_core::PositionIntent::SellToClose
+            )
         )
         && (req.take_profit.is_some() || req.stop_loss.is_some());
 
     // On broker plugins that do not support native atomic brackets (e.g. Robinhood), permit
-    // opening simple orders ONLY when gateway write-ahead exit arming applies (`Buy` entry)
-    // or programmatic fill callbacks are registered on a `Buy` opening order so exits arm on fill.
-    // Short `Simple` opening entries fail closed until short write-ahead exit plans are supported.
+    // opening simple orders ONLY when gateway write-ahead exit arming applies (`Buy` entry with
+    // explicit take_profit or stop_loss). Short `Simple` entries and bare `Simple` buys without
+    // exit legs fail closed when `require_bracket_on_entry` is enabled.
     if effective_policy.require_bracket_on_entry
         && !plugin_meta.capabilities.supports_bracket_orders
-        && (needs_gateway_exit_plan
-            || (req.side == gateway_core::OrderSide::Buy && state.fill_callbacks.has_callbacks()))
+        && needs_gateway_exit_plan
     {
         effective_policy.require_bracket_on_entry = false;
     }
@@ -674,14 +679,12 @@ async fn submit_order_checked_locked(
         }) => {
             let order = *order;
             state.increment_orders_today().await;
-            let cid_key = validated_cid
-                .as_deref()
-                .unwrap_or(&req.client_order_id);
-            state.idempotency.lock().await.record(
-                &plugin_meta.id,
-                cid_key,
-                order.clone(),
-            );
+            let cid_key = validated_cid.as_deref().unwrap_or(&req.client_order_id);
+            state
+                .idempotency
+                .lock()
+                .await
+                .record(&plugin_meta.id, cid_key, order.clone());
             {
                 let mut seen = state.seen_fills.lock().await;
                 seen.track_order_id(&order.id);
@@ -743,7 +746,10 @@ async fn submit_order_checked_locked(
                     None,
                     e.to_string(),
                 );
-            } else if matches!(e, GatewayError::PolicyRejected(_) | GatewayError::Validation(_)) {
+            } else if matches!(
+                e,
+                GatewayError::PolicyRejected(_) | GatewayError::Validation(_)
+            ) {
                 state.emit_alert(
                     TradeAlertKind::OrderRejectedByPolicy,
                     &plugin_meta.id,
@@ -815,12 +821,21 @@ async fn replace_order_checked(
             Err(e) => return Err(e),
         },
     };
-    let open_orders_for_guard: Vec<Order> = open_orders_raw
+    let mut open_orders_for_guard: Vec<Order> = open_orders_raw
         .into_iter()
         .filter(|o| !o.status.is_terminal())
         .collect();
+    if !existing.status.is_terminal()
+        && find_order_recursive(&open_orders_for_guard, clean_id).is_none()
+    {
+        open_orders_for_guard.push(existing.clone());
+    }
 
-    let effective_req = build_effective_replaced_order_request(&existing, req)?;
+    let effective_req = build_effective_replaced_order_request_with_open_orders(
+        &existing,
+        req,
+        &open_orders_for_guard,
+    )?;
 
     // Gather live broker context for Layer 1 Common Policy + Layer 2 Broker Validation.
     let account = match plugin.get_account().await {
@@ -856,9 +871,10 @@ async fn replace_order_checked(
 
     let active_policy = state.current_risk_policy();
     let mut replace_policy = active_policy.clone();
-    if existing.order_class == gateway_core::OrderClass::Bracket {
-        // Parent broker orders do not carry child TP/SL legs in the replace payload; keep
-        // non-bracket replace checks active while enforcing GTC persistence if mandatory brackets are on.
+    if existing.order_class == OrderClass::Bracket {
+        // Parent broker orders must keep GTC persistence when mandatory brackets are enabled.
+        // If child TP/SL legs were not yet hydrated (unfilled entry without nested/sibling legs),
+        // fall back cleanly to Simple checks while preserving bracket TIF enforcement.
         if active_policy.require_bracket_on_entry
             && effective_req.time_in_force != gateway_core::TimeInForce::Gtc
         {
@@ -867,7 +883,9 @@ async fn replace_order_checked(
                 effective_req.time_in_force.as_str()
             )));
         }
-        replace_policy.require_bracket_on_entry = false;
+        if effective_req.order_class != OrderClass::Bracket {
+            replace_policy.require_bracket_on_entry = false;
+        }
     }
 
     let wash_sale_cooldowns = if replace_policy.wash_sale_policy.surfaces_to_decision() {
@@ -1164,9 +1182,9 @@ async fn protobuf_rpc_endpoint(
         Some(PluginRpcRequestPayload::ReplaceOrder(proto_rep)) => {
             let (order_id, rep_req) =
                 match gateway_core::proto::proto_replace_order_request_into_domain(proto_rep) {
-                Ok(v) => v,
-                Err(e) => return proto_rpc_error_response(&state, req_id, e),
-            };
+                    Ok(v) => v,
+                    Err(e) => return proto_rpc_error_response(&state, req_id, e),
+                };
             match replace_order_checked(&state, requested_plugin, &order_id, &rep_req).await {
                 Ok(CheckedOrderReplace::Replaced(ord)) => {
                     let resp = PluginRpcResponse {
@@ -1191,16 +1209,7 @@ async fn protobuf_rpc_endpoint(
             };
             let order_id = cancel_req.order_id.clone();
             let meta = plugin.metadata();
-            let is_live = meta.environment.is_live() || state.config.environment.is_live();
-            let live_enabled = is_live && state.config.live_locks.is_live_unlocked();
-            if let Err(e) = gateway_core::authorize_cedar_cancel_order(
-                &meta.id,
-                &meta.id,
-                &meta.id,
-                &order_id,
-                is_live,
-                live_enabled,
-            ) {
+            if let Err(e) = authorize_cancel_order(&state, &meta, &order_id) {
                 return proto_rpc_error_response(&state, req_id, e);
             }
             match plugin.cancel_order(&order_id).await {
@@ -1774,6 +1783,28 @@ async fn submit_order(
     }
 }
 
+fn authorize_cancel_order(
+    state: &GatewayState,
+    meta: &gateway_plugin_sdk::PluginMetadata,
+    order_id: &str,
+) -> Result<(), GatewayError> {
+    state
+        .config
+        .live_locks
+        .validate(state.config.environment, meta.environment)?;
+    let is_live = meta.environment.is_live() || state.config.environment.is_live();
+    let live_enabled = is_live && state.config.live_locks.is_live_unlocked();
+    gateway_core::authorize_cedar_cancel_order(
+        &meta.id,
+        &meta.id,
+        &meta.id,
+        order_id,
+        is_live,
+        live_enabled,
+    )?;
+    Ok(())
+}
+
 async fn cancel_order(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -1785,16 +1816,7 @@ async fn cancel_order(
         Err(e) => return error_response(&state, &headers, e),
     };
     let meta = plugin.metadata();
-    let is_live = meta.environment.is_live() || state.config.environment.is_live();
-    let live_enabled = is_live && state.config.live_locks.is_live_unlocked();
-    if let Err(e) = gateway_core::authorize_cedar_cancel_order(
-        &meta.id,
-        &meta.id,
-        &meta.id,
-        &id,
-        is_live,
-        live_enabled,
-    ) {
+    if let Err(e) = authorize_cancel_order(&state, &meta, &id) {
         return error_response(&state, &headers, e);
     }
     match plugin.cancel_order(&id).await {
@@ -1958,7 +1980,10 @@ async fn put_preferences(
 async fn list_approvals(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
     let approvals = state.list_approvals();
     let proto = ProtoListApprovalsResponse {
-        approvals: approvals.iter().map(ProtoPendingApprovalOrder::from).collect(),
+        approvals: approvals
+            .iter()
+            .map(ProtoPendingApprovalOrder::from)
+            .collect(),
     };
     negotiated_ok(
         &headers,
@@ -2094,7 +2119,12 @@ async fn list_alerts(
     let proto = ProtoListTradeAlertsResponse {
         alerts: alerts.iter().map(ProtoTradeAlert::from).collect(),
     };
-    negotiated_ok(&headers, StatusCode::OK, &proto, &json!({ "alerts": alerts }))
+    negotiated_ok(
+        &headers,
+        StatusCode::OK,
+        &proto,
+        &json!({ "alerts": alerts }),
+    )
 }
 
 /// Write-only alert destination registration (`POST /v1/alerts/destinations`) — NEVER echoes URL/token!
@@ -2359,10 +2389,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/v1/account", get(get_account))
         .route("/v1/positions", get(list_positions))
         .route("/v1/orders", get(list_orders).post(submit_order))
-        .route(
-            "/v1/orders/by-client-id/{cid}",
-            get(get_order_by_client_id),
-        )
+        .route("/v1/orders/by-client-id/{cid}", get(get_order_by_client_id))
         .route(
             "/v1/orders/{id}",
             get(get_order).delete(cancel_order).patch(replace_order),
@@ -2381,7 +2408,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/v1/alerts", get(list_alerts))
         .route("/v1/alerts/test", post(send_test_alert))
         .route("/v1/alerts/destinations", post(save_alert_destination))
-        .route("/v1/alerts/destinations/status", get(alert_destinations_status))
+        .route(
+            "/v1/alerts/destinations/status",
+            get(alert_destinations_status),
+        )
         // Programmatic HMAC-signed order-fill callback registration & status
         .route("/v1/callbacks/register", post(register_fill_callback))
         .route("/v1/callbacks/status", get(fill_callbacks_status))

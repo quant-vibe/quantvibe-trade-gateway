@@ -48,9 +48,10 @@ pub use oco::{
     PendingOvernightStopConfirmation,
 };
 pub use policy::{
-    build_effective_replaced_order_request, evaluate_pre_trade_policy, validate_client_order_id,
-    IdempotencyLedger, KillSwitchState, LiveSafetyLocks, PolicyContext, PolicyDecision,
-    PolicyVerdict, RiskPolicyConfig,
+    build_effective_replaced_order_request,
+    build_effective_replaced_order_request_with_open_orders, evaluate_pre_trade_policy,
+    validate_client_order_id, IdempotencyLedger, KillSwitchState, LiveSafetyLocks, PolicyContext,
+    PolicyDecision, PolicyVerdict, RiskPolicyConfig,
 };
 pub use preferences::{ApprovalStatus, PendingApprovalOrder, UserTradingPreferences};
 pub use proto::CONTENT_TYPE_PROTOBUF;
@@ -72,13 +73,11 @@ pub use types::{
 };
 #[cfg(feature = "native")]
 pub use vault::WriteOnlyCredentialVault;
-pub use vault::{
-    validate_profile_id, CredentialStatus, SaveCredentialsRequest, VaultSecrets,
-};
+pub use vault::{validate_profile_id, CredentialStatus, SaveCredentialsRequest, VaultSecrets};
 pub use wash_sale::{
     check_opposite_side_wash_trade_conflict, extract_realized_loss_events_from_fills,
-    reconstruct_wash_sale_cooldowns, wash_sale_matches_order, WashSaleCooldown,
-    WashSaleLossEvent, WashSalePolicy, IRS_WASH_SALE_WINDOW_DAYS,
+    reconstruct_wash_sale_cooldowns, wash_sale_matches_order, WashSaleCooldown, WashSaleLossEvent,
+    WashSalePolicy, IRS_WASH_SALE_WINDOW_DAYS,
 };
 pub use wash_sale_impact::{
     compute_wash_sale_impact, WashSaleDisallowedEvent, WashSaleImpactSummary,

@@ -378,13 +378,22 @@ pub fn wash_sale_matches_order(
     false
 }
 
-fn collect_open_orders_recursive<'a>(orders: &'a [Order], out: &mut Vec<&'a Order>) {
+fn collect_open_orders_recursive<'a>(
+    orders: &'a [Order],
+    exclude: Option<&str>,
+    out: &mut Vec<&'a Order>,
+) {
     for ord in orders {
+        if exclude.is_some_and(|ex| {
+            ord.id.trim() == ex || ord.parent_order_id.as_deref().map(str::trim) == Some(ex)
+        }) {
+            continue;
+        }
         if !ord.status.is_terminal() {
             out.push(ord);
         }
         if !ord.legs.is_empty() {
-            collect_open_orders_recursive(&ord.legs, out);
+            collect_open_orders_recursive(&ord.legs, exclude, out);
         }
     }
 }
@@ -407,15 +416,11 @@ pub fn check_opposite_side_wash_trade_conflict(
     if open_orders.is_empty() {
         return None;
     }
-    let mut active = Vec::new();
-    collect_open_orders_recursive(open_orders, &mut active);
-
     let exclude = exclude_order_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut active = Vec::new();
+    collect_open_orders_recursive(open_orders, exclude, &mut active);
 
     for open in active {
-        if exclude.is_some_and(|ex| open.id == ex) {
-            continue;
-        }
         if !canonical_symbol_eq(&open.symbol, &order.symbol) {
             continue;
         }
