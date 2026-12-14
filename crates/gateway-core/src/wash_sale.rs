@@ -33,7 +33,9 @@ pub enum WashSalePolicy {
     /// Allow orders while surfacing active 30-day cooldowns as a non-blocking advisory guideline.
     #[default]
     Warn,
-    /// Disabled (do not evaluate advisory wash-sale cooldown guidelines).
+    /// UI-only informational tracking: never fed to AI prompts or evaluated during order decisions.
+    Info,
+    /// Disabled (do not evaluate or display wash-sale cooldown tracking).
     Off,
 }
 
@@ -42,6 +44,7 @@ impl WashSalePolicy {
         match self {
             Self::Block => "block",
             Self::Warn => "warn",
+            Self::Info => "info",
             Self::Off => "off",
         }
     }
@@ -50,19 +53,33 @@ impl WashSalePolicy {
         match raw.trim().to_ascii_lowercase().as_str() {
             "block" => Ok(Self::Block),
             "warn" => Ok(Self::Warn),
+            "info" => Ok(Self::Info),
             "off" => Ok(Self::Off),
             other => Err(GatewayError::Validation(format!(
-                "invalid wash_sale_policy {other:?}; expected \"block\", \"warn\", or \"off\""
+                "invalid wash_sale_policy {other:?}; expected \"block\", \"warn\", \"info\", or \"off\""
             ))),
         }
+    }
+
+    /// `true` when advisory wash-sale warnings should run during order evaluation / AI cycles.
+    #[inline]
+    pub fn surfaces_to_decision(self) -> bool {
+        matches!(self, Self::Warn | Self::Block)
+    }
+
+    /// `true` when wash-sale cooldowns and tax-impact telemetry should be computed for the UI.
+    #[inline]
+    pub fn tracks_in_ui(self) -> bool {
+        !matches!(self, Self::Off)
     }
 
     #[inline]
     pub fn strictness_rank(self) -> u8 {
         match self {
             Self::Off => 0,
-            Self::Warn => 1,
-            Self::Block => 2,
+            Self::Info => 1,
+            Self::Warn => 2,
+            Self::Block => 3,
         }
     }
 
@@ -114,7 +131,7 @@ pub struct WashSaleCooldown {
     pub realized_loss: FixedDecimal,
 }
 
-fn classify_symbol_for_wash_sale(raw_symbol: &str) -> (String, String, bool, bool) {
+pub(crate) fn classify_symbol_for_wash_sale(raw_symbol: &str) -> (String, String, bool, bool) {
     let canonical = canonicalize_symbol(raw_symbol);
     if is_occ_option_symbol(&canonical) {
         if let Ok(parsed) = parse_occ_option_symbol(&canonical) {
@@ -128,7 +145,7 @@ fn classify_symbol_for_wash_sale(raw_symbol: &str) -> (String, String, bool, boo
     (eq.clone(), eq, false, false)
 }
 
-fn parse_utc_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_utc_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     let clean = raw.trim();
     if clean.is_empty() {
         return None;
@@ -538,9 +555,15 @@ mod tests {
             WashSalePolicy::Block
         );
         assert_eq!(
-            WashSalePolicy::Off.stricter(WashSalePolicy::Warn),
+            WashSalePolicy::Off.stricter(WashSalePolicy::Info),
+            WashSalePolicy::Info
+        );
+        assert_eq!(
+            WashSalePolicy::Info.stricter(WashSalePolicy::Warn),
             WashSalePolicy::Warn
         );
+        assert!(!WashSalePolicy::Info.surfaces_to_decision());
+        assert!(WashSalePolicy::Info.tracks_in_ui());
         assert!(WashSalePolicy::parse_str("invalid").is_err());
     }
 

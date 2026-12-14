@@ -21,6 +21,7 @@ pub mod symbol;
 pub mod types;
 pub mod vault;
 pub mod wash_sale;
+pub mod wash_sale_impact;
 
 pub use alerts::{
     validate_alert_destination_url, AlertDestinationKind, AlertDestinationStatus,
@@ -78,4 +79,7 @@ pub use wash_sale::{
     check_opposite_side_wash_trade_conflict, extract_realized_loss_events_from_fills,
     reconstruct_wash_sale_cooldowns, wash_sale_matches_order, WashSaleCooldown,
     WashSaleLossEvent, WashSalePolicy, IRS_WASH_SALE_WINDOW_DAYS,
+};
+pub use wash_sale_impact::{
+    compute_wash_sale_impact, WashSaleDisallowedEvent, WashSaleImpactSummary,
 };
