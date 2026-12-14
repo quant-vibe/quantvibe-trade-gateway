@@ -57,7 +57,10 @@ pub fn is_open_working_opening_order(order: &Order, positions: Option<&[Position
             held = held.checked_add(p.qty).unwrap_or(held);
         }
     }
-    let total_qty = order.qty.unwrap_or(FixedDecimal::ZERO);
+    let Some(total_qty) = order.qty else {
+        // Fail-safe: unquantified notional-only orders cannot be proven <= held position.
+        return order.notional.is_some();
+    };
     let remaining = total_qty
         .checked_sub(order.filled_qty)
         .unwrap_or(FixedDecimal::ZERO)

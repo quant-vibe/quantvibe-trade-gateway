@@ -1,5 +1,5 @@
 //! Robinhood REST API adapter implementing [`BrokerPlugin`] with canonical `BRK.B` normalization
-//! and mock-HTTP integration tests.
+//! and loopback-HTTP integration tests.
 
 use crate::config::{RobinhoodAuth, RobinhoodPluginConfig};
 use crate::wire::{
@@ -995,14 +995,14 @@ mod tests {
     use tokio::sync::Mutex;
 
     #[derive(Default)]
-    struct MockRhState {
+    struct LoopbackRhState {
         submitted_symbols: Vec<String>,
         canceled_ids: Vec<String>,
         fail_next_status: Option<u16>,
     }
 
-    async fn spawn_mock_robinhood() -> (String, Arc<Mutex<MockRhState>>) {
-        let state = Arc::new(Mutex::new(MockRhState::default()));
+    async fn spawn_loopback_robinhood() -> (String, Arc<Mutex<LoopbackRhState>>) {
+        let state = Arc::new(Mutex::new(LoopbackRhState::default()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base_url = format!("http://{addr}");
@@ -1013,7 +1013,7 @@ mod tests {
                 "/accounts/",
                 get({
                     let base = base_for_routes.clone();
-                    move |headers: HeaderMap, State(st): State<Arc<Mutex<MockRhState>>>| {
+                    move |headers: HeaderMap, State(st): State<Arc<Mutex<LoopbackRhState>>>| {
                         let base = base.clone();
                         async move {
                             if let Some(code) = st.lock().await.fail_next_status.take() {
@@ -1154,7 +1154,7 @@ mod tests {
                         }
                     }
                 })
-                .post(|State(st): State<Arc<Mutex<MockRhState>>>, Json(body): Json<Value>| async move {
+                .post(|State(st): State<Arc<Mutex<LoopbackRhState>>>, Json(body): Json<Value>| async move {
                     let sym = body["symbol"].as_str().unwrap_or("").to_string();
                     let ref_id = body["ref_id"].as_str().unwrap_or("cid").to_string();
                     st.lock().await.submitted_symbols.push(sym.clone());
@@ -1209,7 +1209,7 @@ mod tests {
             )
             .route(
                 "/orders/{id}/cancel/",
-                post(|Path(id): Path<String>, State(st): State<Arc<Mutex<MockRhState>>>| async move {
+                post(|Path(id): Path<String>, State(st): State<Arc<Mutex<LoopbackRhState>>>| async move {
                     st.lock().await.canceled_ids.push(id);
                     (StatusCode::OK, Json(json!({})))
                 }),
@@ -1223,8 +1223,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn robinhood_mock_integration_brk_b_replace_and_secret_redaction() {
-        let (base_url, mock_state) = spawn_mock_robinhood().await;
+    async fn robinhood_loopback_integration_brk_b_replace_and_secret_redaction() {
+        let (base_url, loopback_state) = spawn_loopback_robinhood().await;
 
         // Live lock missing -> fail closed.
         let locked_cfg = RobinhoodPluginConfig::new(
@@ -1295,7 +1295,7 @@ mod tests {
             .unwrap();
         assert_eq!(ord.symbol, "BRK-B");
         assert_eq!(ord.broker_symbol, "BRK.B");
-        assert_eq!(mock_state.lock().await.submitted_symbols, vec!["BRK.B"]);
+        assert_eq!(loopback_state.lock().await.submitted_symbols, vec!["BRK.B"]);
 
         // Replace performs cancel + resubmit cleanly.
         let replaced = plugin
@@ -1309,15 +1309,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replaced.limit_price.unwrap().to_string(), "452");
-        assert_eq!(mock_state.lock().await.canceled_ids, vec!["rh-ord-1"]);
+        assert_eq!(loopback_state.lock().await.canceled_ids, vec!["rh-ord-1"]);
 
         // 401 and 503 errors MUST scrub OAuth token even if upstream echoes it back!
-        mock_state.lock().await.fail_next_status = Some(401);
+        loopback_state.lock().await.fail_next_status = Some(401);
         let err_401 = plugin.get_account().await.unwrap_err();
         assert!(matches!(err_401, GatewayError::Auth(_)));
         assert!(!err_401.to_string().contains("rh_canary_oauth_secret_998877"));
 
-        mock_state.lock().await.fail_next_status = Some(503);
+        loopback_state.lock().await.fail_next_status = Some(503);
         let err_503 = plugin.get_account().await.unwrap_err();
         assert!(matches!(err_503, GatewayError::Unavailable(_)));
         assert!(!err_503.to_string().contains("rh_canary_oauth_secret_998877"));
