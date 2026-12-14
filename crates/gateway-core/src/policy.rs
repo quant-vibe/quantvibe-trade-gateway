@@ -19,7 +19,8 @@ use crate::symbol::{
 };
 use crate::types::{
     Account, Asset, AssetClass, ExecutionEnvironment, MarketClock, Order, OrderClass, OrderRequest,
-    OrderSide, OrderType, Position, PositionIntent, ReplaceOrderRequest, TimeInForce,
+    OrderSide, OrderType, Position, PositionIntent, ReplaceOrderRequest, StopLossSpec,
+    TakeProfitSpec, TimeInForce,
 };
 use crate::wash_sale::{
     check_opposite_side_wash_trade_conflict, wash_sale_matches_order, WashSaleCooldown,
@@ -320,20 +321,7 @@ fn existing_equity_qty_for_symbol(positions: &[Position], symbol: &str) -> Fixed
         if pos.asset_class == AssetClass::UsEquity
             && canonicalize_us_share_class_symbol(&pos.symbol) == target
         {
-            total = total.checked_add(pos.qty).unwrap_or(total);
-        }
-    }
-    total
-}
-
-/// Sum existing absolute market value for matching canonical symbol (`BRK.B` <-> `BRK-B`).
-fn existing_position_notional_for_symbol(positions: &[Position], symbol: &str) -> FixedDecimal {
-    let target = canonicalize_symbol(symbol);
-    let mut total = FixedDecimal::ZERO;
-    for pos in positions {
-        if canonicalize_symbol(&pos.symbol) == target {
-            let mv = pos.market_value.abs().unwrap_or(FixedDecimal::ZERO);
-            total = total.checked_add(mv).unwrap_or(total);
+            total = total.saturating_add(pos.qty);
         }
     }
     total
@@ -345,10 +333,29 @@ fn existing_option_qty_for_contract(positions: &[Position], occ_symbol: &str) ->
     let mut total = FixedDecimal::ZERO;
     for pos in positions {
         if pos.asset_class == AssetClass::UsOption && canonicalize_symbol(&pos.symbol) == target {
-            total = total.checked_add(pos.qty).unwrap_or(total);
+            total = total.saturating_add(pos.qty);
         }
     }
     total
+}
+
+fn symbol_matches_underlying_root(
+    sym_a: &str,
+    asset_a: &AssetClass,
+    sym_b: &str,
+    asset_b: &AssetClass,
+) -> bool {
+    if *asset_a == AssetClass::UsOption || is_occ_option_symbol(sym_a) {
+        if let Ok(parsed_a) = parse_occ_option_symbol(sym_a) {
+            return occ_matches_target(&parsed_a, sym_b);
+        }
+    }
+    if *asset_b == AssetClass::UsOption || is_occ_option_symbol(sym_b) {
+        if let Ok(parsed_b) = parse_occ_option_symbol(sym_b) {
+            return occ_matches_target(&parsed_b, sym_a);
+        }
+    }
+    canonicalize_symbol(sym_a) == canonicalize_symbol(sym_b)
 }
 
 fn occ_matches_target(parsed: &crate::ParsedOccOption, equity_or_occ: &str) -> bool {
@@ -393,7 +400,7 @@ impl OpenOrderNetter {
             }
             let key = canonical_position_net_key(&pos.asset_class, &pos.symbol);
             let entry = remaining_qty.entry(key).or_insert(FixedDecimal::ZERO);
-            *entry = entry.checked_add(pos.qty).unwrap_or(*entry);
+            *entry = entry.saturating_add(pos.qty);
         }
         Self {
             remaining_qty,
@@ -461,16 +468,14 @@ impl OpenOrderNetter {
                 } else {
                     incremental
                 };
-                *held = held.checked_add(closed).unwrap_or(FixedDecimal::ZERO);
+                *held = held.saturating_add(closed);
                 closed
             }
             _ => FixedDecimal::ZERO,
         };
 
         if let Some(k) = parent_key {
-            let updated = prev_oco_covered
-                .checked_add(newly_closed)
-                .unwrap_or(prev_oco_covered);
+            let updated = prev_oco_covered.saturating_add(newly_closed);
             self.oco_closed_max.insert(k, updated);
         }
 
@@ -610,6 +615,107 @@ fn position_unit_mark_price(positions: &[Position], ord: &Order) -> Option<Fixed
         .next()
 }
 
+/// Total non-terminal open closing quantity on `open_orders` matching `(asset_class, symbol, side)`,
+/// excluding `exclude_order_id` and deduplicating OCO/bracket siblings sharing a `parent_order_id`.
+fn sibling_deduped_open_closing_qty(
+    open_orders: &[Order],
+    exclude_order_id: Option<&str>,
+    asset_class: &AssetClass,
+    symbol: &str,
+    side: OrderSide,
+) -> FixedDecimal {
+    let target_key = canonical_position_net_key(asset_class, symbol);
+    let excluded_id = exclude_order_id.map(str::trim).filter(|s| !s.is_empty());
+    let excluded_parent = excluded_id.and_then(|ex| {
+        open_orders.iter().find_map(|ord| {
+            if ord.id == ex
+                && ord.side == side
+                && canonical_position_net_key(&ord.asset_class, &ord.symbol) == target_key
+            {
+                ord.parent_order_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        })
+    });
+
+    let mut unlinked = FixedDecimal::ZERO;
+    let mut by_parent: std::collections::BTreeMap<String, FixedDecimal> =
+        std::collections::BTreeMap::new();
+    for ord in open_orders {
+        if ord.status.is_terminal() || ord.side != side {
+            continue;
+        }
+        if excluded_id.is_some_and(|ex| ex == ord.id) {
+            continue;
+        }
+        if matches!(
+            ord.position_intent,
+            Some(PositionIntent::BuyToOpen | PositionIntent::SellToOpen)
+        ) {
+            continue;
+        }
+        if canonical_position_net_key(&ord.asset_class, &ord.symbol) != target_key {
+            continue;
+        }
+        let Some(rem_qty) = ord
+            .qty
+            .and_then(|q| q.checked_sub(ord.filled_qty).ok())
+            .filter(|q| q.is_positive())
+        else {
+            continue;
+        };
+        if let Some(pid) = ord
+            .parent_order_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            if excluded_parent.as_deref() == Some(pid) {
+                continue;
+            }
+            let entry = by_parent
+                .entry(pid.to_string())
+                .or_insert(FixedDecimal::ZERO);
+            *entry = entry.max_val(rem_qty);
+        } else {
+            unlinked = unlinked.saturating_add(rem_qty);
+        }
+    }
+    by_parent
+        .into_values()
+        .fold(unlinked, |acc, q| acc.saturating_add(q))
+}
+
+fn available_position_qty_after_open_closes(
+    existing_signed: FixedDecimal,
+    open_orders: &[Order],
+    exclude_order_id: Option<&str>,
+    asset_class: &AssetClass,
+    symbol: &str,
+    side: OrderSide,
+) -> FixedDecimal {
+    let open_closing =
+        sibling_deduped_open_closing_qty(open_orders, exclude_order_id, asset_class, symbol, side);
+    match side {
+        OrderSide::Sell if existing_signed.is_positive() => existing_signed
+            .checked_sub(open_closing)
+            .unwrap_or(FixedDecimal::ZERO)
+            .max_val(FixedDecimal::ZERO),
+        OrderSide::Buy if existing_signed.is_negative() => existing_signed
+            .abs()
+            .unwrap_or(FixedDecimal::ZERO)
+            .checked_sub(open_closing)
+            .unwrap_or(FixedDecimal::ZERO)
+            .max_val(FixedDecimal::ZERO),
+        _ => FixedDecimal::ZERO,
+    }
+}
+
 /// Compute total deployed capital in fixed-point USD across open `positions` (long market value,
 /// short non-option gross notional, and uncovered short-option collateral without double-counting
 /// covered-call equity shares) plus non-terminal opening `open_orders`.
@@ -618,10 +724,45 @@ pub fn compute_current_invested_usd(
     open_orders: &[Order],
     exclude_order_id: Option<&str>,
 ) -> Result<FixedDecimal, String> {
+    compute_invested_usd_impl(positions, open_orders, exclude_order_id, None, true)
+}
+
+fn existing_exposure_for_underlying_root(
+    positions: &[Position],
+    open_orders: &[Order],
+    exclude_order_id: Option<&str>,
+    asset_class: &AssetClass,
+    canonical_symbol: &str,
+) -> Result<FixedDecimal, String> {
+    compute_invested_usd_impl(
+        positions,
+        open_orders,
+        exclude_order_id,
+        Some((asset_class, canonical_symbol)),
+        false,
+    )
+}
+
+fn compute_invested_usd_impl(
+    positions: &[Position],
+    open_orders: &[Order],
+    exclude_order_id: Option<&str>,
+    underlying_filter: Option<(&AssetClass, &str)>,
+    fail_closed_on_missing_pos_mark: bool,
+) -> Result<FixedDecimal, String> {
+    let matches_target = |sym: &str, ac: &AssetClass| -> bool {
+        match underlying_filter {
+            Some((t_ac, t_sym)) => symbol_matches_underlying_root(sym, ac, t_sym, t_ac),
+            None => true,
+        }
+    };
     let mut free_long_shares: std::collections::BTreeMap<String, FixedDecimal> =
         std::collections::BTreeMap::new();
     for pos in positions {
-        if pos.asset_class == AssetClass::UsEquity && pos.qty.is_positive() {
+        if pos.asset_class == AssetClass::UsEquity
+            && pos.qty.is_positive()
+            && matches_target(&pos.symbol, &pos.asset_class)
+        {
             let canon = canonicalize_us_share_class_symbol(&pos.symbol);
             let entry = free_long_shares.entry(canon).or_insert(FixedDecimal::ZERO);
             *entry = entry
@@ -634,7 +775,7 @@ pub fn compute_current_invested_usd(
     let mut short_call_positions: Vec<(crate::ParsedOccOption, FixedDecimal, FixedDecimal, &str)> =
         Vec::new();
     for pos in positions {
-        if pos.qty == FixedDecimal::ZERO {
+        if pos.qty == FixedDecimal::ZERO || !matches_target(&pos.symbol, &pos.asset_class) {
             continue;
         }
         let mult = if pos.asset_class == AssetClass::UsOption {
@@ -663,10 +804,13 @@ pub fn compute_current_invested_usd(
                 .map_err(|_| format!("position {} notional overflow", pos.symbol))?
         };
         if !abs_mv.is_positive() {
-            return Err(format!(
-                "position {} lacks positive market_value or current_price for target_invested_cap_usd check",
-                pos.symbol
-            ));
+            if fail_closed_on_missing_pos_mark {
+                return Err(format!(
+                    "position {} lacks positive market_value or current_price for target_invested_cap_usd check",
+                    pos.symbol
+                ));
+            }
+            continue;
         }
 
         if pos.asset_class == AssetClass::UsOption && pos.qty.is_negative() {
@@ -722,7 +866,7 @@ pub fn compute_current_invested_usd(
 
     let mut netter = OpenOrderNetter::from_positions(positions);
     for ord in open_orders {
-        if ord.status.is_terminal() {
+        if ord.status.is_terminal() || !matches_target(&ord.symbol, &ord.asset_class) {
             continue;
         }
         if exclude_order_id.is_some_and(|ex| !ex.is_empty() && ex == ord.id) {
@@ -870,11 +1014,14 @@ pub fn compute_current_invested_usd(
     Ok(total)
 }
 
-/// Determine whether an order strictly reduces existing risk exposure (without flipping sides).
+/// Determine whether an order strictly reduces existing risk exposure (without flipping sides),
+/// accounting for sibling-deduped non-terminal closing orders already open on the broker.
 fn is_strictly_risk_reducing(
     order: &OrderRequest,
     asset_class: &AssetClass,
     positions: &[Position],
+    open_orders: &[Order],
+    exclude_order_id: Option<&str>,
 ) -> bool {
     let qty = match order.qty {
         Some(q) if q.is_positive() => q,
@@ -885,20 +1032,27 @@ fn is_strictly_risk_reducing(
     } else {
         existing_equity_qty_for_symbol(positions, &order.symbol)
     };
+    let avail = available_position_qty_after_open_closes(
+        existing,
+        open_orders,
+        exclude_order_id,
+        asset_class,
+        &order.symbol,
+        order.side,
+    );
 
     match order.side {
         OrderSide::Sell => {
             !matches!(order.position_intent, Some(PositionIntent::SellToOpen))
                 && existing.is_positive()
-                && qty <= existing
+                && avail.is_positive()
+                && qty <= avail
         }
         OrderSide::Buy => {
             !matches!(order.position_intent, Some(PositionIntent::BuyToOpen))
                 && existing.is_negative()
-                && existing
-                    .abs()
-                    .map(|short_abs| qty <= short_abs)
-                    .unwrap_or(false)
+                && avail.is_positive()
+                && qty <= avail
         }
     }
 }
@@ -982,7 +1136,13 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
         );
     }
 
-    let risk_reducing = is_strictly_risk_reducing(order, &asset_class, &ctx.positions);
+    let risk_reducing = is_strictly_risk_reducing(
+        order,
+        &asset_class,
+        &ctx.positions,
+        &ctx.open_orders,
+        ctx.exclude_order_id.as_deref(),
+    );
 
     // 4. Kill switch
     if ctx.kill_switch.enabled {
@@ -2226,51 +2386,6 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                         ),
                     );
                 }
-
-                // Single-position concentration (canonical BRK.B <-> BRK-B aggregation for BOTH
-                // opening long orders AND opening/increasing short equity positions!)
-                if ctx.config.max_single_position_pct.is_negative()
-                    || ctx.config.max_single_position_pct > FixedDecimal::ONE
-                {
-                    record(
-                        "max_single_position_pct",
-                        false,
-                        format!(
-                            "invalid max_single_position_pct ({}) outside [0, 1] fails closed",
-                            ctx.config.max_single_position_pct
-                        ),
-                    );
-                } else if (order.side == OrderSide::Buy || asset_class == AssetClass::UsEquity)
-                    && ctx.config.max_single_position_pct.is_positive()
-                {
-                    if !ctx.account.equity.is_positive() {
-                        record("max_single_position_pct", false, format!("account equity ({}) must be positive to evaluate position concentration", ctx.account.equity));
-                    } else {
-                        let existing_mv = existing_position_notional_for_symbol(
-                            &ctx.positions,
-                            &canonical_symbol,
-                        );
-                        match existing_mv
-                            .checked_add(notional)
-                            .and_then(|mv| mv.checked_div(ctx.account.equity))
-                        {
-                            Ok(pct) if pct > ctx.config.max_single_position_pct => {
-                                record("max_single_position_pct", false, format!("projected position concentration ({pct}) exceeds max_single_position_pct ({})", ctx.config.max_single_position_pct));
-                            }
-                            Ok(pct) => record(
-                                "max_single_position_pct",
-                                true,
-                                format!("projected concentration ({pct}) within cap"),
-                            ),
-                            Err(_) => record(
-                                "max_single_position_pct",
-                                false,
-                                "position concentration calculation overflow (fail-closed)"
-                                    .to_string(),
-                            ),
-                        }
-                    }
-                }
             }
             None => {
                 record(
@@ -2293,7 +2408,15 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
         None
     });
     if asset_class == AssetClass::UsEquity && order.side == OrderSide::Sell {
-        let existing_shares = existing_equity_qty_for_symbol(&ctx.positions, &canonical_symbol);
+        let held_shares = existing_equity_qty_for_symbol(&ctx.positions, &canonical_symbol);
+        let avail_shares = available_position_qty_after_open_closes(
+            held_shares,
+            &ctx.open_orders,
+            ctx.exclude_order_id.as_deref(),
+            &AssetClass::UsEquity,
+            &canonical_symbol,
+            OrderSide::Sell,
+        );
         let sell_qty = effective_equity_qty;
 
         if let Some(qty) = sell_qty {
@@ -2302,23 +2425,23 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
             let is_explicit_short =
                 matches!(order.position_intent, Some(PositionIntent::SellToOpen));
 
-            if is_explicit_close && (!existing_shares.is_positive() || qty > existing_shares) {
+            if is_explicit_close && (!avail_shares.is_positive() || qty > avail_shares) {
                 record(
                     "closing_oversell_prevention",
                     false,
                     format!(
-                        "sell_to_close qty ({qty}) exceeds existing long {canonical_symbol} position ({existing_shares})"
+                        "sell_to_close qty ({qty}) exceeds unreserved long {canonical_symbol} position ({avail_shares} available of {held_shares} held)"
                     ),
                 );
-            } else if existing_shares.is_positive() && qty > existing_shares && !is_explicit_short {
+            } else if held_shares.is_positive() && qty > avail_shares && !is_explicit_short {
                 record(
                     "short_flip_prevention",
                     false,
                     format!(
-                        "sell qty ({qty}) exceeds long {canonical_symbol} position ({existing_shares}) and would flip short"
+                        "sell qty ({qty}) exceeds unreserved long {canonical_symbol} position ({avail_shares} available of {held_shares} held) and would flip short"
                     ),
                 );
-            } else if (!existing_shares.is_positive() || qty > existing_shares)
+            } else if (!held_shares.is_positive() || qty > avail_shares)
                 && (!ctx.config.allow_short_equity || !ctx.account.shorting_enabled)
             {
                 record(
@@ -2329,8 +2452,7 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                         ctx.config.allow_short_equity, ctx.account.shorting_enabled
                     ),
                 );
-            } else if !existing_shares.is_positive()
-                && ctx.asset.as_ref().is_some_and(|a| !a.shortable)
+            } else if !held_shares.is_positive() && ctx.asset.as_ref().is_some_and(|a| !a.shortable)
             {
                 record(
                     "asset_shortable",
@@ -2341,12 +2463,12 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                 record(
                     "closing_oversell_prevention",
                     true,
-                    format!("sell qty ({qty}) verified against position ({existing_shares})"),
+                    format!("sell qty ({qty}) verified against position ({avail_shares} available of {held_shares} held)"),
                 );
             }
 
             // Covered-call share encumbrance guard when selling underlying equity shares!
-            if existing_shares.is_positive() {
+            if held_shares.is_positive() {
                 let encumbered = encumbered_short_call_shares(
                     &ctx.positions,
                     &ctx.open_orders,
@@ -2354,9 +2476,7 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                     &canonical_symbol,
                 );
                 if encumbered.is_positive() {
-                    let remaining = existing_shares
-                        .checked_sub(qty)
-                        .unwrap_or(FixedDecimal::ZERO);
+                    let remaining = avail_shares.checked_sub(qty).unwrap_or(FixedDecimal::ZERO);
                     if remaining < encumbered {
                         record(
                             "covered_call_share_encumbrance",
@@ -2385,17 +2505,20 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
     {
         let existing_shares = existing_equity_qty_for_symbol(&ctx.positions, &canonical_symbol);
         if let Some(qty) = effective_equity_qty {
-            let short_abs = if existing_shares.is_negative() {
-                existing_shares.abs().unwrap_or(FixedDecimal::ZERO)
-            } else {
-                FixedDecimal::ZERO
-            };
-            if !existing_shares.is_negative() || qty > short_abs {
+            let short_abs = available_position_qty_after_open_closes(
+                existing_shares,
+                &ctx.open_orders,
+                ctx.exclude_order_id.as_deref(),
+                &AssetClass::UsEquity,
+                &canonical_symbol,
+                OrderSide::Buy,
+            );
+            if !existing_shares.is_negative() || !short_abs.is_positive() || qty > short_abs {
                 record(
                     "equity_closing_overbuy",
                     false,
                     format!(
-                        "buy_to_close qty ({qty}) exceeds existing short {canonical_symbol} position ({short_abs})"
+                        "buy_to_close qty ({qty}) exceeds unreserved short {canonical_symbol} position ({short_abs})"
                     ),
                 );
             } else {
@@ -2436,33 +2559,67 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                     let qty = order.qty.unwrap_or(FixedDecimal::ZERO);
                     let existing_opt =
                         existing_option_qty_for_contract(&ctx.positions, &parsed.occ_symbol);
+                    let avail_long_opt = available_position_qty_after_open_closes(
+                        existing_opt,
+                        &ctx.open_orders,
+                        ctx.exclude_order_id.as_deref(),
+                        &AssetClass::UsOption,
+                        &parsed.occ_symbol,
+                        OrderSide::Sell,
+                    );
+                    let avail_short_opt_abs = available_position_qty_after_open_closes(
+                        existing_opt,
+                        &ctx.open_orders,
+                        ctx.exclude_order_id.as_deref(),
+                        &AssetClass::UsOption,
+                        &parsed.occ_symbol,
+                        OrderSide::Buy,
+                    );
                     let is_closing_long_opt = order.side == OrderSide::Sell
                         && (matches!(order.position_intent, Some(PositionIntent::SellToClose))
                             || (order.position_intent.is_none()
-                                && existing_opt.is_positive()
-                                && qty <= existing_opt));
+                                && avail_long_opt.is_positive()
+                                && qty <= avail_long_opt));
+                    let is_closing_short_opt = order.side == OrderSide::Buy
+                        && (matches!(order.position_intent, Some(PositionIntent::BuyToClose))
+                            || (order.position_intent.is_none()
+                                && avail_short_opt_abs.is_positive()
+                                && qty <= avail_short_opt_abs));
+
+                    if order.side == OrderSide::Buy
+                        && !is_closing_short_opt
+                        && ctx.account.options_trading_level < 2
+                    {
+                        record(
+                            "options_trading_level",
+                            false,
+                            format!(
+                                "opening buy option order requires options_trading_level >= 2 (account level={})",
+                                ctx.account.options_trading_level
+                            ),
+                        );
+                    }
 
                     if order.side == OrderSide::Buy
                         && matches!(order.position_intent, Some(PositionIntent::BuyToClose))
-                        && (!existing_opt.is_negative()
-                            || qty > existing_opt.abs().unwrap_or(FixedDecimal::ZERO))
+                        && (!avail_short_opt_abs.is_positive() || qty > avail_short_opt_abs)
                     {
                         record(
                             "option_closing_overbuy",
                             false,
                             format!(
-                                "buy_to_close option qty ({qty}) exceeds short position ({existing_opt})"
+                                "buy_to_close option qty ({qty}) exceeds unreserved short position ({avail_short_opt_abs} available of {existing_opt})"
                             ),
                         );
                     } else if order.side == OrderSide::Sell
                         && matches!(order.position_intent, Some(PositionIntent::SellToClose))
-                        && (!existing_opt.is_positive() || qty > existing_opt)
+                        && (!avail_long_opt.is_positive() || qty > avail_long_opt)
                     {
                         record(
                             "option_closing_oversell",
                             false,
                             format!(
-                                "sell_to_close option qty ({qty}) exceeds long position ({existing_opt})"
+                                "sell_to_close option qty ({qty}) exceeds unreserved long position ({avail_long_opt} available of {existing_opt})"
                             ),
                         );
                     } else if order.side == OrderSide::Sell && !is_closing_long_opt {
@@ -2524,9 +2681,8 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                                     && pos.qty.is_positive()
                                     && option_root_matches_equity(&parsed.occ_symbol, &pos.symbol)
                                 {
-                                    total_underlying_shares = total_underlying_shares
-                                        .checked_add(pos.qty)
-                                        .unwrap_or(total_underlying_shares);
+                                    total_underlying_shares =
+                                        total_underlying_shares.saturating_add(pos.qty);
                                 }
                             }
                             let already_encumbered = encumbered_short_call_shares(
@@ -2588,6 +2744,78 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                                     ),
                                 );
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Single-position concentration per underlying root (equity + option root exposure +
+    // sibling-deduped pending opening orders, plus uncovered short-option collateral;
+    // covered calls are excluded).
+    if !risk_reducing {
+        if let Some(order_exposure) = effective_risk_notional {
+            if ctx.config.max_single_position_pct.is_negative()
+                || ctx.config.max_single_position_pct > FixedDecimal::ONE
+            {
+                record(
+                    "max_single_position_pct",
+                    false,
+                    format!(
+                        "invalid max_single_position_pct ({}) outside [0, 1] fails closed",
+                        ctx.config.max_single_position_pct
+                    ),
+                );
+            } else if ctx.config.max_single_position_pct.is_positive()
+                && !(asset_class == AssetClass::UsOption && order_is_covered_call)
+                && (order.side == OrderSide::Buy
+                    || asset_class == AssetClass::UsEquity
+                    || asset_class == AssetClass::UsOption)
+            {
+                if !ctx.account.equity.is_positive() {
+                    record(
+                        "max_single_position_pct",
+                        false,
+                        format!(
+                            "account equity ({}) must be positive to evaluate position concentration",
+                            ctx.account.equity
+                        ),
+                    );
+                } else {
+                    match existing_exposure_for_underlying_root(
+                        &ctx.positions,
+                        &ctx.open_orders,
+                        ctx.exclude_order_id.as_deref(),
+                        &asset_class,
+                        &canonical_symbol,
+                    )
+                    .and_then(|existing_mv| {
+                        existing_mv
+                            .checked_add(order_exposure)
+                            .and_then(|mv| mv.checked_div(ctx.account.equity))
+                            .map_err(|_| {
+                                "position concentration calculation overflow (fail-closed)"
+                                    .to_string()
+                            })
+                    }) {
+                        Ok(pct) if pct > ctx.config.max_single_position_pct => {
+                            record(
+                                "max_single_position_pct",
+                                false,
+                                format!(
+                                    "projected position concentration ({pct}) exceeds max_single_position_pct ({})",
+                                    ctx.config.max_single_position_pct
+                                ),
+                            );
+                        }
+                        Ok(pct) => record(
+                            "max_single_position_pct",
+                            true,
+                            format!("projected concentration ({pct}) within cap"),
+                        ),
+                        Err(err_msg) => {
+                            record("max_single_position_pct", false, err_msg);
                         }
                     }
                 }
@@ -2710,11 +2938,76 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
     }
 }
 
+fn hydrate_bracket_legs_for_replace(
+    existing: &Order,
+    open_orders: &[Order],
+) -> (OrderClass, Option<TakeProfitSpec>, Option<StopLossSpec>) {
+    if existing.order_class != OrderClass::Bracket {
+        return (OrderClass::Simple, None, None);
+    }
+
+    let mut tp: Option<TakeProfitSpec> = None;
+    let mut sl: Option<StopLossSpec> = None;
+    let detached = open_orders.iter().filter(|ord| {
+        !ord.status.is_terminal()
+            && ord.id != existing.id
+            && ord.parent_order_id.as_deref() == Some(existing.id.as_str())
+            && ord.side != existing.side
+    });
+    for leg in existing
+        .legs
+        .iter()
+        .filter(|l| !l.status.is_terminal())
+        .chain(detached)
+    {
+        match leg.order_type {
+            OrderType::Limit if tp.is_none() => {
+                if let Some(lp) = leg.limit_price.filter(|p| p.is_positive()) {
+                    tp = Some(TakeProfitSpec { limit_price: lp });
+                }
+            }
+            OrderType::Stop if sl.is_none() => {
+                if let Some(sp) = leg.stop_price.filter(|p| p.is_positive()) {
+                    sl = Some(StopLossSpec {
+                        stop_price: sp,
+                        limit_price: None,
+                    });
+                }
+            }
+            OrderType::StopLimit if sl.is_none() => {
+                if let Some(sp) = leg.stop_price.filter(|p| p.is_positive()) {
+                    sl = Some(StopLossSpec {
+                        stop_price: sp,
+                        limit_price: leg.limit_price.filter(|p| p.is_positive()),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let (Some(tp_spec), Some(sl_spec)) = (tp, sl) {
+        (OrderClass::Bracket, Some(tp_spec), Some(sl_spec))
+    } else {
+        (OrderClass::Simple, None, None)
+    }
+}
+
 /// Validate a [`ReplaceOrderRequest`] and merge it onto an existing open [`Order`] to produce the
 /// effective post-replace [`OrderRequest`] for full non-bypassable Layer 1 + Layer 2 policy checks.
 pub fn build_effective_replaced_order_request(
     existing: &Order,
     replace: &ReplaceOrderRequest,
+) -> Result<OrderRequest, GatewayError> {
+    build_effective_replaced_order_request_with_open_orders(existing, replace, &[])
+}
+
+/// Same as [`build_effective_replaced_order_request`], additionally searching `open_orders` for
+/// detached child TP/SL legs when `existing.order_class == OrderClass::Bracket`.
+pub fn build_effective_replaced_order_request_with_open_orders(
+    existing: &Order,
+    replace: &ReplaceOrderRequest,
+    open_orders: &[Order],
 ) -> Result<OrderRequest, GatewayError> {
     if existing.status.is_terminal() {
         return Err(GatewayError::Conflict(format!(
@@ -2810,6 +3103,9 @@ pub fn build_effective_replaced_order_request(
         }
     }
 
+    let (hydrated_class, hydrated_tp, hydrated_sl) =
+        hydrate_bracket_legs_for_replace(existing, open_orders);
+
     Ok(OrderRequest {
         plugin_id: replace
             .plugin_id
@@ -2819,8 +3115,7 @@ pub fn build_effective_replaced_order_request(
         asset_class: Some(existing.asset_class.clone()),
         side: existing.side,
         order_type: existing.order_type,
-        // Existing broker orders may not carry child TP/SL legs on the parent Order record.
-        order_class: OrderClass::Simple,
+        order_class: hydrated_class,
         time_in_force: replace.time_in_force.unwrap_or(existing.time_in_force),
         qty,
         notional,
@@ -2831,8 +3126,8 @@ pub fn build_effective_replaced_order_request(
         extended_hours: existing.extended_hours,
         client_order_id,
         position_intent: existing.position_intent,
-        take_profit: None,
-        stop_loss: None,
+        take_profit: hydrated_tp,
+        stop_loss: hydrated_sl,
         reference_price: effective_limit_price.or(effective_stop_price),
         extra: BTreeMap::new(),
     })

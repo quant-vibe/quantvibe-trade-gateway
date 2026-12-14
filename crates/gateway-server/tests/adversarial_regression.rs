@@ -153,7 +153,9 @@ impl BrokerPlugin for DrawdownBroker {
 #[tokio::test]
 async fn replace_order_cannot_bypass_common_layer_or_stage_b_via_rest_or_protobuf_rpc() {
     let dir = tempdir().unwrap();
-    let papersim = Arc::new(PaperSimPlugin::new(FixedDecimal::from_i64(100_000).unwrap()));
+    let papersim = Arc::new(PaperSimPlugin::new(
+        FixedDecimal::from_i64(100_000).unwrap(),
+    ));
     let registry = PluginRegistry::new("papersim");
     registry.register(papersim).unwrap();
 
@@ -291,9 +293,12 @@ async fn replace_order_cannot_bypass_common_layer_or_stage_b_via_rest_or_protobu
 }
 
 #[tokio::test]
-async fn policy_hardening_blocks_notional_sell_bypass_bad_trailing_oto_short_cap_and_tif_mutation() {
+async fn policy_hardening_blocks_notional_sell_bypass_bad_trailing_oto_short_cap_and_tif_mutation()
+{
     let dir = tempdir().unwrap();
-    let papersim = Arc::new(PaperSimPlugin::new(FixedDecimal::from_i64(100_000).unwrap()));
+    let papersim = Arc::new(PaperSimPlugin::new(
+        FixedDecimal::from_i64(100_000).unwrap(),
+    ));
     let registry = PluginRegistry::new("papersim");
     registry.register(papersim).unwrap();
 
@@ -349,7 +354,11 @@ async fn policy_hardening_blocks_notional_sell_bypass_bad_trailing_oto_short_cap
         .await
         .unwrap();
     assert_eq!(bad_trail.status(), 422);
-    assert!(bad_trail.text().await.unwrap().contains("trailing_stop_spec"));
+    assert!(bad_trail
+        .text()
+        .await
+        .unwrap()
+        .contains("trailing_stop_spec"));
 
     // 3. OTO with inverted take_profit <= entry -> 422 oto_leg_geometry!
     let bad_oto = http
@@ -394,8 +403,50 @@ async fn policy_hardening_blocks_notional_sell_bypass_bad_trailing_oto_short_cap
         .unwrap()
         .contains("max_single_position_pct"));
 
-    // 5. Cash-secured short put with $200 premium (< $15k) but $20,000 strike collateral (>= $15k)
-    //    MUST enter Stage B pending approval (`202 Accepted`)!
+    // 5. Cash-secured short put with $200 premium (< $15k) but $20,000 strike collateral:
+    //    - First, MUST be rejected (`422 max_single_position_pct`) under the 10% ($10k) single-position cap!
+    let short_put_blocked = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218P00200000",
+            "asset_class": "us_option",
+            "side": "sell",
+            "order_type": "limit",
+            "time_in_force": "day",
+            "qty": "1",
+            "limit_price": "2.00",
+            "position_intent": "sell_to_open",
+            "client_order_id": "cid-short-put-cap-blocked"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(short_put_blocked.status(), 422);
+    assert!(short_put_blocked
+        .text()
+        .await
+        .unwrap()
+        .contains("max_single_position_pct"));
+
+    //    - After raising max_single_position_pct to 25% ($25k), the same $20,000 collateral (>= $15k
+    //      approval threshold) MUST enter Stage B pending approval (`202 Accepted`)!
+    let mut prefs: gateway_core::UserTradingPreferences = http
+        .get(format!("{base}/v1/preferences"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    prefs.max_single_position_pct = FixedDecimal::from_str_exact("0.25").unwrap();
+    let put_prefs = http
+        .put(format!("{base}/v1/preferences"))
+        .json(&prefs)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_prefs.status(), 200);
+
     let short_put = http
         .post(format!("{base}/v1/orders"))
         .json(&json!({
@@ -504,7 +555,10 @@ async fn live_intraday_daily_loss_limit_rejects_orders_and_emits_daily_loss_aler
         .unwrap();
     assert_eq!(resp.status(), 422);
     let body: Value = resp.json().await.unwrap();
-    assert!(body["detail"].as_str().unwrap().contains("daily_loss_limit"));
+    assert!(body["detail"]
+        .as_str()
+        .unwrap()
+        .contains("daily_loss_limit"));
 
     let alerts: Value = http
         .get(format!("{base}/v1/alerts"))
@@ -552,7 +606,9 @@ async fn kill_switch_approvals_and_alert_destinations_persist_across_restart_and
 
     // --- Boot #1 ---
     let (approval_id, base1_url) = {
-        let papersim = Arc::new(PaperSimPlugin::new(FixedDecimal::from_i64(100_000).unwrap()));
+        let papersim = Arc::new(PaperSimPlugin::new(
+            FixedDecimal::from_i64(100_000).unwrap(),
+        ));
         let registry = PluginRegistry::new("papersim");
         registry.register(papersim).unwrap();
         let mut cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
@@ -658,7 +714,11 @@ async fn kill_switch_approvals_and_alert_destinations_persist_across_restart_and
         }
 
         // Verify persisted files on disk are 0600 and contain ZERO webhook secrets.
-        for fname in ["kill_switch.json", "pending_approvals.json", "alert_destinations.json"] {
+        for fname in [
+            "kill_switch.json",
+            "pending_approvals.json",
+            "alert_destinations.json",
+        ] {
             let path = dir.path().join(fname);
             let raw = fs::read_to_string(&path).unwrap();
             assert!(!raw.contains("secret_path_canary_8899"));
@@ -675,7 +735,9 @@ async fn kill_switch_approvals_and_alert_destinations_persist_across_restart_and
     let _ = base1_url;
 
     // --- Boot #2 (Fresh GatewayState reading same vault_dir!) ---
-    let papersim2 = Arc::new(PaperSimPlugin::new(FixedDecimal::from_i64(100_000).unwrap()));
+    let papersim2 = Arc::new(PaperSimPlugin::new(
+        FixedDecimal::from_i64(100_000).unwrap(),
+    ));
     let registry2 = PluginRegistry::new("papersim");
     registry2.register(papersim2).unwrap();
     let mut cfg2 = GatewayServerConfig::test_paper(dir.path().to_path_buf());
@@ -756,12 +818,23 @@ async fn kill_switch_approvals_and_alert_destinations_persist_across_restart_and
     received_alerts.lock().await.clear();
     let url_approve = format!("{base2}/v1/approvals/{approval_id}/approve");
     let (r_a, r_b) = tokio::join!(
-        http.post(&url_approve).json(&json!({"note": "race-a"})).send(),
-        http.post(&url_approve).json(&json!({"note": "race-b"})).send(),
+        http.post(&url_approve)
+            .json(&json!({"note": "race-a"}))
+            .send(),
+        http.post(&url_approve)
+            .json(&json!({"note": "race-b"}))
+            .send(),
     );
-    let mut statuses = vec![r_a.unwrap().status().as_u16(), r_b.unwrap().status().as_u16()];
+    let mut statuses = vec![
+        r_a.unwrap().status().as_u16(),
+        r_b.unwrap().status().as_u16(),
+    ];
     statuses.sort();
-    assert_eq!(statuses, vec![200, 409], "concurrent approves must yield one 200 and one 409");
+    assert_eq!(
+        statuses,
+        vec![200, 409],
+        "concurrent approves must yield one 200 and one 409"
+    );
 
     // Alert destination MUST still deliver after restart!
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -822,9 +895,10 @@ async fn stdio_plugin_subprocess_never_inherits_gateway_secrets() {
     let registry = PluginRegistry::new("env-check-stdio");
     registry.register_from_manifest(&manifest, None).unwrap();
     let plugin = registry.resolve(Some("env-check-stdio")).unwrap();
-    let health = plugin.health().await.expect(
-        "stdio plugin exited non-zero — gateway secrets leaked into child environment!",
-    );
+    let health = plugin
+        .health()
+        .await
+        .expect("stdio plugin exited non-zero — gateway secrets leaked into child environment!");
     assert!(health.ok);
 
     // Restore original env cleanly.
@@ -842,7 +916,9 @@ async fn stdio_plugin_subprocess_never_inherits_gateway_secrets() {
 async fn security_hardening_dns_rebinding_atomic_cred_validation_live_alert_vault_and_ui_csp() {
     let dir = tempdir().unwrap();
     let registry = PluginRegistry::new("papersim");
-    registry.register(Arc::new(PaperSimPlugin::default())).unwrap();
+    registry
+        .register(Arc::new(PaperSimPlugin::default()))
+        .unwrap();
     let state = GatewayState::new(
         GatewayServerConfig::test_paper(dir.path().to_path_buf()),
         registry,
@@ -917,8 +993,14 @@ async fn security_hardening_dns_rebinding_atomic_cred_validation_live_alert_vaul
         .await
         .unwrap();
     let lower = ui_html.to_ascii_lowercase();
-    assert!(!lower.contains("style="), "UI HTML must not contain inline style= under strict CSP");
-    assert!(!lower.contains("onclick="), "UI HTML must not contain inline onclick=");
+    assert!(
+        !lower.contains("style="),
+        "UI HTML must not contain inline style= under strict CSP"
+    );
+    assert!(
+        !lower.contains("onclick="),
+        "UI HTML must not contain inline onclick="
+    );
     assert!(ui_html.contains("pref-blocked-symbols"));
     assert!(ui_html.contains("alert-dest-form"));
 

@@ -32,6 +32,8 @@ impl FixedDecimal {
     pub const ZERO: Self = Self(0);
     pub const ONE: Self = Self(NANOS_PER_UNIT);
     pub const HUNDRED: Self = Self(100 * NANOS_PER_UNIT);
+    pub const MAX: Self = Self(i128::MAX);
+    pub const MIN: Self = Self(i128::MIN);
 
     #[inline]
     pub const fn from_scaled_nanos(nanos: i128) -> Self {
@@ -100,17 +102,11 @@ impl FixedDecimal {
     }
 
     pub fn abs(self) -> Result<Self, DecimalError> {
-        self.0
-            .checked_abs()
-            .map(Self)
-            .ok_or(DecimalError::Overflow)
+        self.0.checked_abs().map(Self).ok_or(DecimalError::Overflow)
     }
 
     pub fn checked_neg(self) -> Result<Self, DecimalError> {
-        self.0
-            .checked_neg()
-            .map(Self)
-            .ok_or(DecimalError::Overflow)
+        self.0.checked_neg().map(Self).ok_or(DecimalError::Overflow)
     }
 
     pub fn checked_add(self, rhs: Self) -> Result<Self, DecimalError> {
@@ -118,6 +114,11 @@ impl FixedDecimal {
             .checked_add(rhs.0)
             .map(Self)
             .ok_or(DecimalError::Overflow)
+    }
+
+    #[inline]
+    pub const fn saturating_add(self, rhs: Self) -> Self {
+        Self(self.0.saturating_add(rhs.0))
     }
 
     pub fn checked_sub(self, rhs: Self) -> Result<Self, DecimalError> {

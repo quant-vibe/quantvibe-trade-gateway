@@ -449,7 +449,9 @@ async fn alpaca_websocket_trade_updates_dispatches_signed_fill_callback_with_chi
                         }
                     })
                     .to_string();
-                    let _ = ws.send(Message::Binary(fill_frame.into_bytes().into())).await;
+                    let _ = ws
+                        .send(Message::Binary(fill_frame.into_bytes().into()))
+                        .await;
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             });
@@ -566,6 +568,39 @@ async fn replace_order_supports_resting_exit_limit_stop_stop_limit_and_nested_ch
     assert_eq!(patched_tp["limit_price"], "225");
     assert_eq!(patched_tp["qty"], "8");
 
+    // An unlinked second `sell_to_close` 10 while 8 shares remain open MUST be rejected (oversell);
+    // once the resting TP order is canceled, submitting SL 10 succeeds.
+    let oversell_sl_resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "AAPL",
+            "side": "sell",
+            "order_type": "stop_limit",
+            "time_in_force": "gtc",
+            "qty": "10",
+            "stop_price": "190.00",
+            "limit_price": "189.00",
+            "position_intent": "sell_to_close",
+            "client_order_id": "cid-exit-sl-oversell"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversell_sl_resp.status(), 422);
+    assert!(oversell_sl_resp
+        .text()
+        .await
+        .unwrap()
+        .contains("closing_oversell_prevention"));
+
+    let patched_tp_id = patched_tp["id"].as_str().unwrap();
+    let cancel_tp = http
+        .delete(format!("{base}/v1/orders/{patched_tp_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_tp.status(), 200);
+
     // 2. Place resting SELL STOP_LIMIT protective stop ($190 stop / $189 limit) -> replace via Protobuf
     //    using `stop_price` + `stop_limit_price`!
     let sl_resp = http
@@ -680,21 +715,23 @@ async fn replace_order_supports_resting_exit_limit_stop_stop_limit_and_nested_ch
         )
         .route(
             "/v2/assets/{symbol}",
-            get(|axum::extract::Path(sym): axum::extract::Path<String>| async move {
-                Json(json!({
-                    "symbol": sym,
-                    "class": "us_equity",
-                    "name": "Apple Inc",
-                    "exchange": "NASDAQ",
-                    "status": "active",
-                    "tradable": true,
-                    "marginable": true,
-                    "shortable": false,
-                    "easy_to_borrow": false,
-                    "fractionable": true,
-                    "overnight_tradable": true
-                }))
-            }),
+            get(
+                |axum::extract::Path(sym): axum::extract::Path<String>| async move {
+                    Json(json!({
+                        "symbol": sym,
+                        "class": "us_equity",
+                        "name": "Apple Inc",
+                        "exchange": "NASDAQ",
+                        "status": "active",
+                        "tradable": true,
+                        "marginable": true,
+                        "shortable": false,
+                        "easy_to_borrow": false,
+                        "fractionable": true,
+                        "overnight_tradable": true
+                    }))
+                },
+            ),
         )
         .route(
             "/v2/account/activities/FILL",
@@ -774,8 +811,12 @@ async fn replace_order_supports_resting_exit_limit_stop_stop_limit_and_nested_ch
     .unwrap();
     let alp_plugin = Arc::new(
         AlpacaPlugin::new(
-            AlpacaPluginConfig::new(ExecutionEnvironment::Paper, creds, LiveSafetyLocks::default())
-                .with_loopback_url(&alp_url),
+            AlpacaPluginConfig::new(
+                ExecutionEnvironment::Paper,
+                creds,
+                LiveSafetyLocks::default(),
+            )
+            .with_loopback_url(&alp_url),
         )
         .unwrap(),
     );
