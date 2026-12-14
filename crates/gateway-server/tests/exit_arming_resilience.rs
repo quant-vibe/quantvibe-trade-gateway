@@ -609,6 +609,19 @@ impl BrokerPlugin for FaultInjectingBroker {
             if let Some(ref cid) = request.client_order_id {
                 filled.client_order_id = cid.clone();
             }
+            let filled_sym = filled.symbol.clone();
+            let deduct = filled.filled_qty;
+            if deduct.is_positive() {
+                let remove_pos = if let Some(pos) = st.positions.get_mut(&filled_sym) {
+                    pos.qty = pos.qty.checked_sub(deduct).unwrap_or(FixedDecimal::ZERO);
+                    !pos.qty.is_positive()
+                } else {
+                    false
+                };
+                if remove_pos {
+                    st.positions.remove(&filled_sym);
+                }
+            }
             st.orders.push(filled);
             return Err(GatewayError::Unavailable(
                 "ambiguous timeout after replacement filled".to_string(),
@@ -2400,4 +2413,174 @@ async fn scenario_21_filled_stop_replacement_with_remaining_live_qty_rearms_inst
         .find(|o| !o.status.is_terminal())
         .expect("uncovered remainder must be re-armed");
     assert!(active_sl.client_order_id.starts_with("exit_sl_"));
+    assert_eq!(active_sl.qty, Some(FixedDecimal::from_i64(3).unwrap()));
+}
+
+#[tokio::test]
+async fn scenario_22_filled_stop_replacement_small_live_qty_and_stale_position_defer_safely() {
+    // Part (i): BUY 3, partial 2 -> stop replacement fills 2 while returning error -> remaining 1 fills
+    // (`0 < live_qty (1) <= rep.filled_qty (2)` and `!entry_still_open`) -> defers 1 poll then re-arms qty=1!
+    let dir1 = tempfile::Builder::new()
+        .prefix("tg-sw-oco-fillrep-small")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker1 = FaultInjectingBroker::new("alpaca", true, true);
+    let (base1, state1) = start_gateway(dir1.path().to_path_buf(), broker1.clone()).await;
+    let plugin1: Arc<dyn BrokerPlugin> = broker1.clone();
+
+    let http = reqwest::Client::new();
+    let resp1 = http
+        .post(format!("{base1}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "3",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "sw-oco-fillrep-small-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::CREATED);
+    let entry_id1 = resp1.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker1
+        .simulate_partial_or_full_fill(&entry_id1, 2, "4.00")
+        .await;
+    let _ = poll_plugin_once(&state1, &plugin1).await;
+    broker1
+        .set_live_position_price("NVDA261218C00150000", "2.20")
+        .await;
+    reconcile_exit_plans_for_plugin(&state1, &plugin1).await;
+
+    {
+        let mut store = state1.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.last_stop_reprice_at_utc =
+            Some((Utc::now() - chrono::Duration::seconds(35)).to_rfc3339());
+        store.upsert(plan).unwrap();
+    }
+    broker1
+        .set_live_position_price("NVDA261218C00150000", "1.80")
+        .await;
+    broker1
+        .set_fill_replacement_and_cancel_old_then_fail_count(1)
+        .await;
+    reconcile_exit_plans_for_plugin(&state1, &plugin1).await;
+
+    // Remaining 1 entry contract fills (`entry.status == Filled`, `live_qty == 1 <= rep.filled_qty == 2`).
+    broker1
+        .simulate_partial_or_full_fill(&entry_id1, 1, "4.00")
+        .await;
+    broker1
+        .set_live_position_price("NVDA261218C00150000", "1.80")
+        .await;
+    // Sync `filled_qty = 3` and `entry == Filled` via poll_plugin_once; Poll N hits deferral.
+    let _ = poll_plugin_once(&state1, &plugin1).await;
+    let plan_deferred = state1.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_deferred.status, GatewayExitPlanStatus::RetryPending);
+    assert!(plan_deferred.pending_stop_replace_cid.is_none());
+    assert!(plan_deferred.software_stop_triggered);
+
+    // Wait past `next_retry_at_utc`, then Poll N+1 must re-arm exact remaining `qty == 1`.
+    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+    reconcile_exit_plans_for_plugin(&state1, &plugin1).await;
+    let plan_rearmed = state1.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_rearmed.status, GatewayExitPlanStatus::Armed);
+    let active_sl = broker1
+        .exit_orders()
+        .await
+        .into_iter()
+        .find(|o| !o.status.is_terminal())
+        .expect("remaining 1 contract must be armed");
+    assert!(active_sl.client_order_id.starts_with("exit_sl_"));
+    assert_eq!(active_sl.qty, Some(FixedDecimal::from_i64(1).unwrap()));
+
+    // Part (ii): Stale position (`live_qty == 2` on Poll N, then drops to `0` on Poll N+1) ->
+    // Poll N defers without oversell; Poll N+1 hits Step 3 `Completed`.
+    let dir2 = tempfile::Builder::new()
+        .prefix("tg-sw-oco-fillrep-stale")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let broker2 = FaultInjectingBroker::new("alpaca", true, true);
+    let (base2, state2) = start_gateway(dir2.path().to_path_buf(), broker2.clone()).await;
+    let plugin2: Arc<dyn BrokerPlugin> = broker2.clone();
+
+    let resp2 = http
+        .post(format!("{base2}/v1/orders"))
+        .json(&json!({
+            "symbol": "NVDA261218C00150000",
+            "asset_class": "us_option",
+            "side": "buy",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "2",
+            "limit_price": "4.00",
+            "position_intent": "buy_to_open",
+            "take_profit": { "limit_price": "6.50" },
+            "stop_loss": { "stop_price": "2.40" },
+            "client_order_id": "sw-oco-fillrep-stale-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::CREATED);
+    let entry_id2 = resp2.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    broker2
+        .simulate_partial_or_full_fill(&entry_id2, 2, "4.00")
+        .await;
+    let _ = poll_plugin_once(&state2, &plugin2).await;
+    broker2
+        .set_live_position_price("NVDA261218C00150000", "2.20")
+        .await;
+    reconcile_exit_plans_for_plugin(&state2, &plugin2).await;
+
+    {
+        let mut store = state2.exit_plans.lock().await;
+        let mut plan = store.list_all().into_iter().next().unwrap();
+        plan.last_stop_reprice_at_utc =
+            Some((Utc::now() - chrono::Duration::seconds(35)).to_rfc3339());
+        store.upsert(plan).unwrap();
+    }
+    broker2
+        .set_live_position_price("NVDA261218C00150000", "1.80")
+        .await;
+    broker2
+        .set_fill_replacement_and_cancel_old_then_fail_count(1)
+        .await;
+    reconcile_exit_plans_for_plugin(&state2, &plugin2).await;
+
+    // Simulate stale broker positions snapshot still showing `qty = 2` on Poll N.
+    broker2
+        .seed_position("NVDA261218C00150000", AssetClass::UsOption, 2, "1.80")
+        .await;
+    reconcile_exit_plans_for_plugin(&state2, &plugin2).await;
+    let plan_stale_wait = state2.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_stale_wait.status, GatewayExitPlanStatus::RetryPending);
+    let exit_count_before_settle = broker2.exit_orders().await.len();
+
+    // Position settles to 0 and backoff elapses -> Step 3 marks `Completed` with zero oversell!
+    broker2
+        .set_live_position_qty("NVDA261218C00150000", 0)
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+    reconcile_exit_plans_for_plugin(&state2, &plugin2).await;
+    let plan_settled = state2.exit_plans.lock().await.list_all().pop().unwrap();
+    assert_eq!(plan_settled.status, GatewayExitPlanStatus::Completed);
+    assert_eq!(broker2.exit_orders().await.len(), exit_count_before_settle);
 }

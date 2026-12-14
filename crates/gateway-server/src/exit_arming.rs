@@ -785,9 +785,19 @@ async fn handle_canceled_primary_exit(
                     let _ = state.exit_plans.lock().await.upsert(plan.clone());
                     return Some(Vec::new());
                 }
+                let rep_id = rep.id.clone();
                 plan.primary_exit_order_id = Some(rep.id);
-                plan.status = GatewayExitPlanStatus::Completed;
+                plan.exit_revision = plan.exit_revision.saturating_add(1);
+                plan.armed_exit_order_ids.clear();
                 plan.exit_covered_qty = FixedDecimal::ZERO;
+                mark_plan_retry_pending(
+                    state,
+                    plan,
+                    format!(
+                        "stop replacement {rep_id} filled ({}) while broker still reports live_qty={live_qty}; deferring position reconciliation",
+                        rep.filled_qty
+                    ),
+                );
                 let _ = state.exit_plans.lock().await.upsert(plan.clone());
                 return Some(Vec::new());
             }
