@@ -383,20 +383,20 @@ fn canonical_position_net_key(asset_class: &AssetClass, symbol: &str) -> String 
     }
 }
 
-fn oco_group_id(order: &Order) -> Option<&str> {
-    oco_group_id_with_inherited(order, None)
-}
-
 fn oco_group_id_with_inherited<'a>(
     order: &'a Order,
     inherited_parent_id: Option<&'a str>,
 ) -> Option<&'a str> {
-    order
-        .parent_order_id
-        .as_deref()
+    inherited_parent_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| inherited_parent_id.map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            order
+                .parent_order_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| {
             (order.order_class == OrderClass::Oco && !order.id.trim().is_empty())
                 .then_some(order.id.trim())
@@ -421,8 +421,16 @@ fn order_remaining_qty(ord: &Order) -> Result<Option<FixedDecimal>, String> {
     }
 }
 
-fn collect_opposite_side_filled_qty(legs: &[Order], parent_side: OrderSide) -> FixedDecimal {
+fn collect_opposite_side_filled_qty<'a>(
+    legs: &'a [Order],
+    parent_side: OrderSide,
+    seen_ids: &mut std::collections::BTreeSet<&'a str>,
+) -> FixedDecimal {
     legs.iter().fold(FixedDecimal::ZERO, |acc, leg| {
+        let leg_id = leg.id.trim();
+        if !leg_id.is_empty() && !seen_ids.insert(leg_id) {
+            return acc;
+        }
         let own = if leg.side != parent_side && leg.filled_qty.is_positive() {
             leg.filled_qty
         } else {
@@ -431,7 +439,7 @@ fn collect_opposite_side_filled_qty(legs: &[Order], parent_side: OrderSide) -> F
         let nested = if leg.legs.is_empty() {
             FixedDecimal::ZERO
         } else {
-            collect_opposite_side_filled_qty(&leg.legs, parent_side)
+            collect_opposite_side_filled_qty(&leg.legs, parent_side, seen_ids)
         };
         acc.saturating_add(own).saturating_add(nested)
     })
@@ -503,7 +511,13 @@ fn collect_nested_open_legs<'a>(
 
     let next_cap =
         if is_entry_order && matches!(parent.order_class, OrderClass::Bracket | OrderClass::Oto) {
-            let sibling_filled = collect_opposite_side_filled_qty(&parent.legs, parent.side);
+            let mut seen_ids = std::collections::BTreeSet::new();
+            let parent_id = parent.id.trim();
+            if !parent_id.is_empty() {
+                seen_ids.insert(parent_id);
+            }
+            let sibling_filled =
+                collect_opposite_side_filled_qty(&parent.legs, parent.side, &mut seen_ids);
             let remaining_parent_filled = parent
                 .filled_qty
                 .checked_sub(sibling_filled)
@@ -517,10 +531,20 @@ fn collect_nested_open_legs<'a>(
             parent_cap
         };
 
-    let group_parent_id = inherited_parent_id.or_else(|| {
-        let id = parent.id.trim();
-        (!id.is_empty()).then_some(id)
-    });
+    let group_parent_id = inherited_parent_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            parent
+                .parent_order_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let id = parent.id.trim();
+            (!id.is_empty()).then_some(id)
+        });
 
     for leg in &parent.legs {
         if leg.status.is_terminal() {
@@ -775,9 +799,11 @@ fn encumbered_short_call_shares(
     }
 
     let mut netter = OpenOrderNetter::from_positions(positions);
-    let effective_orders = collect_effective_open_orders(open_orders, false).unwrap_or_default();
+    let effective_orders = collect_effective_open_orders(open_orders, false)
+        .expect("collect_effective_open_orders with fail_on_overflow=false is infallible");
     for effective in effective_orders {
         let ord = effective.order;
+        // Fail-closed: only exclude `exclude_order_id` itself, not OCO siblings that callers do not separately account for.
         if exclude_order_id
             .map(str::trim)
             .is_some_and(|ex| !ex.is_empty() && ex == ord.id.trim())
@@ -886,19 +912,19 @@ fn find_excluded_oco_group(
             && ord.side == side
             && canonical_position_net_key(&ord.asset_class, &ord.symbol) == target_key
         {
-            return ord
-                .parent_order_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or(inherited_parent_id)
-                .or_else(|| oco_group_id(ord))
-                .map(str::to_string);
+            return oco_group_id_with_inherited(ord, inherited_parent_id).map(str::to_string);
         }
         if !ord.legs.is_empty() {
-            let next_parent = (!ord_id.is_empty())
-                .then_some(ord_id)
-                .or(inherited_parent_id);
+            let next_parent = inherited_parent_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ord.parent_order_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| (!ord_id.is_empty()).then_some(ord_id));
             if let Some(found) =
                 find_excluded_oco_group(&ord.legs, excluded_id, target_key, side, next_parent)
             {
@@ -919,14 +945,27 @@ fn sibling_deduped_open_closing_qty(
     side: OrderSide,
 ) -> FixedDecimal {
     let target_key = canonical_position_net_key(asset_class, symbol);
+    let effective_orders = collect_effective_open_orders(open_orders, false)
+        .expect("collect_effective_open_orders with fail_on_overflow=false is infallible");
     let excluded_id = exclude_order_id.map(str::trim).filter(|s| !s.is_empty());
-    let excluded_parent = excluded_id
-        .and_then(|ex| find_excluded_oco_group(open_orders, ex, &target_key, side, None));
+    let excluded_parent = excluded_id.and_then(|ex| {
+        effective_orders
+            .iter()
+            .find_map(|effective| {
+                let ord = effective.order;
+                (ord.id.trim() == ex
+                    && ord.side == side
+                    && canonical_position_net_key(&ord.asset_class, &ord.symbol) == target_key)
+                    .then(|| oco_group_id_with_inherited(ord, effective.inherited_parent_id))
+                    .flatten()
+                    .map(str::to_string)
+            })
+            .or_else(|| find_excluded_oco_group(open_orders, ex, &target_key, side, None))
+    });
 
     let mut unlinked = FixedDecimal::ZERO;
     let mut by_parent: std::collections::BTreeMap<String, FixedDecimal> =
         std::collections::BTreeMap::new();
-    let effective_orders = collect_effective_open_orders(open_orders, false).unwrap_or_default();
     for effective in effective_orders {
         let ord = effective.order;
         if ord.side != side {
@@ -3458,6 +3497,7 @@ impl IdempotencyLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::OrderStatus;
     use std::collections::BTreeMap;
 
     fn sample_account(env: ExecutionEnvironment) -> Account {
@@ -4727,5 +4767,237 @@ mod tests {
             .rejection_reasons
             .iter()
             .any(|r| r.contains("notional")));
+    }
+
+    #[test]
+    fn collect_opposite_side_filled_qty_dedupes_duplicate_nested_leg_ids() {
+        let mut tp_child_dup = Order {
+            id: "tp-1".to_string(),
+            client_order_id: "cid-tp-1-dup".to_string(),
+            plugin_id: "alpaca".to_string(),
+            symbol: "AAPL".to_string(),
+            broker_symbol: "AAPL".to_string(),
+            asset_class: AssetClass::UsEquity,
+            side: OrderSide::Sell,
+            order_type: OrderType::Limit,
+            order_class: OrderClass::Bracket,
+            time_in_force: TimeInForce::Gtc,
+            qty: Some(FixedDecimal::from_i64(4).unwrap()),
+            notional: None,
+            filled_qty: FixedDecimal::from_i64(4).unwrap(),
+            filled_avg_price: Some(FixedDecimal::from_i64(160).unwrap()),
+            limit_price: Some(FixedDecimal::from_i64(160).unwrap()),
+            stop_price: None,
+            extended_hours: false,
+            status: OrderStatus::Filled,
+            raw_status: "filled".to_string(),
+            position_intent: None,
+            submitted_at_utc: None,
+            filled_at_utc: None,
+            parent_order_id: Some("brk-entry".to_string()),
+            legs: Vec::new(),
+        };
+        tp_child_dup.legs.push(Order {
+            id: "tp-1".to_string(),
+            client_order_id: "cid-tp-1-nested-dup".to_string(),
+            ..tp_child_dup.clone()
+        });
+        let tp_sibling_dup = Order {
+            id: "  tp-1 ".to_string(),
+            client_order_id: "cid-tp-1-sib-dup".to_string(),
+            legs: Vec::new(),
+            ..tp_child_dup.clone()
+        };
+        let sl_held = Order {
+            id: "sl-1".to_string(),
+            client_order_id: "cid-sl-1".to_string(),
+            order_type: OrderType::Stop,
+            qty: Some(FixedDecimal::from_i64(12).unwrap()),
+            filled_qty: FixedDecimal::ZERO,
+            filled_avg_price: None,
+            limit_price: None,
+            stop_price: Some(FixedDecimal::from_i64(140).unwrap()),
+            status: OrderStatus::New,
+            raw_status: "held".to_string(),
+            legs: Vec::new(),
+            ..tp_child_dup.clone()
+        };
+        let entry = Order {
+            id: "brk-entry".to_string(),
+            client_order_id: "cid-brk-entry".to_string(),
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            order_class: OrderClass::Bracket,
+            qty: Some(FixedDecimal::from_i64(12).unwrap()),
+            filled_qty: FixedDecimal::from_i64(10).unwrap(),
+            filled_avg_price: Some(FixedDecimal::from_i64(150).unwrap()),
+            limit_price: Some(FixedDecimal::from_i64(150).unwrap()),
+            stop_price: None,
+            status: OrderStatus::PartiallyFilled,
+            raw_status: "partially_filled".to_string(),
+            parent_order_id: None,
+            legs: vec![tp_child_dup, tp_sibling_dup, sl_held.clone()],
+            ..sl_held
+        };
+
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(entry.id.trim());
+        assert_eq!(
+            collect_opposite_side_filled_qty(&entry.legs, entry.side, &mut seen),
+            FixedDecimal::from_i64(4).unwrap()
+        );
+
+        // 6 remaining shares (10 bought - 4 sold on tp-1); `sl-1` is capped at 10 - 4 = 6 (NOT 10 - 8 = 2).
+        let pos = vec![Position {
+            symbol: "AAPL".to_string(),
+            broker_symbol: "AAPL".to_string(),
+            asset_class: AssetClass::UsEquity,
+            qty: FixedDecimal::from_i64(6).unwrap(),
+            avg_entry_price: FixedDecimal::from_i64(150).unwrap(),
+            current_price: FixedDecimal::from_i64(150).unwrap(),
+            market_value: FixedDecimal::from_i64(900).unwrap(),
+            unrealized_pl: FixedDecimal::ZERO,
+            cost_basis: None,
+        }];
+        let mut ctx = PolicyContext {
+            config: RiskPolicyConfig {
+                max_order_notional: FixedDecimal::from_i64(50_000).unwrap(),
+                max_single_position_pct: FixedDecimal::ONE,
+                ..RiskPolicyConfig::default()
+            },
+            live_locks: LiveSafetyLocks::default(),
+            plugin_environment: ExecutionEnvironment::Paper,
+            kill_switch: KillSwitchState::default(),
+            account: sample_account(ExecutionEnvironment::Paper),
+            positions: pos,
+            asset: None,
+            daily_pnl: FixedDecimal::ZERO,
+            orders_submitted_today: 0,
+            reference_price: Some(FixedDecimal::from_i64(155).unwrap()),
+            market_clock: None,
+            open_orders: vec![entry],
+            exclude_order_id: None,
+            wash_sale_cooldowns: Vec::new(),
+        };
+        let mut sell_one = base_order("AAPL", OrderSide::Sell, "1");
+        sell_one.limit_price = Some(FixedDecimal::from_i64(155).unwrap());
+        sell_one.position_intent = Some(PositionIntent::SellToClose);
+        let d_blocked = evaluate_pre_trade_policy(&sell_one, &ctx);
+        assert!(!d_blocked.allowed);
+        assert!(d_blocked
+            .rejection_reasons
+            .iter()
+            .any(|r| r.contains("closing_oversell_prevention")));
+
+        ctx.exclude_order_id = Some("sl-1".to_string());
+        let mut replace_sl_six = base_order("AAPL", OrderSide::Sell, "6");
+        replace_sl_six.limit_price = Some(FixedDecimal::from_i64(155).unwrap());
+        replace_sl_six.position_intent = Some(PositionIntent::SellToClose);
+        assert!(evaluate_pre_trade_policy(&replace_sl_six, &ctx).allowed);
+    }
+
+    #[test]
+    fn oco_group_id_three_level_nested_chain_keeps_group_together_without_merging_siblings() {
+        let make_oco =
+            |id: &str, parent_order_id: Option<&str>, qty: i64, raw_status: &str| Order {
+                id: id.to_string(),
+                client_order_id: format!("cid-{id}"),
+                plugin_id: "alpaca".to_string(),
+                symbol: "AAPL".to_string(),
+                broker_symbol: "AAPL".to_string(),
+                asset_class: AssetClass::UsEquity,
+                side: OrderSide::Sell,
+                order_type: OrderType::Limit,
+                order_class: OrderClass::Oco,
+                time_in_force: TimeInForce::Gtc,
+                qty: Some(FixedDecimal::from_i64(qty).unwrap()),
+                notional: None,
+                filled_qty: FixedDecimal::ZERO,
+                filled_avg_price: None,
+                limit_price: Some(FixedDecimal::from_i64(170).unwrap()),
+                stop_price: None,
+                extended_hours: false,
+                status: OrderStatus::New,
+                raw_status: raw_status.to_string(),
+                position_intent: None,
+                submitted_at_utc: None,
+                filled_at_utc: None,
+                parent_order_id: parent_order_id.map(str::to_string),
+                legs: Vec::new(),
+            };
+
+        // 3-level nested chain: grandparent("gp") -> parent("p", parent="gp") -> grandchild("gc", parent="p").
+        let gc = make_oco("gc", Some("p"), 10, "held");
+        let mut p = make_oco("p", Some("gp"), 10, "held");
+        p.legs.push(gc.clone());
+        let mut gp = make_oco("gp", None, 10, "new");
+        gp.legs.push(p.clone());
+
+        assert_eq!(oco_group_id_with_inherited(&gp, None), Some("gp"));
+        assert_eq!(oco_group_id_with_inherited(&p, Some("gp")), Some("gp"));
+        assert_eq!(oco_group_id_with_inherited(&gc, Some("gp")), Some("gp"));
+
+        let pos = vec![Position {
+            symbol: "AAPL".to_string(),
+            broker_symbol: "AAPL".to_string(),
+            asset_class: AssetClass::UsEquity,
+            qty: FixedDecimal::from_i64(10).unwrap(),
+            avg_entry_price: FixedDecimal::from_i64(150).unwrap(),
+            current_price: FixedDecimal::from_i64(150).unwrap(),
+            market_value: FixedDecimal::from_i64(1500).unwrap(),
+            unrealized_pl: FixedDecimal::ZERO,
+            cost_basis: None,
+        }];
+        assert_eq!(
+            compute_current_invested_usd(&pos, std::slice::from_ref(&gp), None).unwrap(),
+            FixedDecimal::from_i64(1500).unwrap()
+        );
+
+        let mut ctx = PolicyContext {
+            config: RiskPolicyConfig {
+                max_order_notional: FixedDecimal::from_i64(50_000).unwrap(),
+                max_single_position_pct: FixedDecimal::ONE,
+                ..RiskPolicyConfig::default()
+            },
+            live_locks: LiveSafetyLocks::default(),
+            plugin_environment: ExecutionEnvironment::Paper,
+            kill_switch: KillSwitchState::default(),
+            account: sample_account(ExecutionEnvironment::Paper),
+            positions: pos.clone(),
+            asset: None,
+            daily_pnl: FixedDecimal::ZERO,
+            orders_submitted_today: 0,
+            reference_price: Some(FixedDecimal::from_i64(175).unwrap()),
+            market_clock: None,
+            open_orders: vec![gp],
+            exclude_order_id: Some("gc".to_string()),
+            wash_sale_cooldowns: Vec::new(),
+        };
+        let mut rep_gc = base_order("AAPL", OrderSide::Sell, "10");
+        rep_gc.limit_price = Some(FixedDecimal::from_i64(175).unwrap());
+        rep_gc.position_intent = Some(PositionIntent::SellToClose);
+        assert!(evaluate_pre_trade_policy(&rep_gc, &ctx).allowed);
+
+        // Two distinct sibling OCO pairs (`oco-a -> ca`, `oco-b -> cb`) stay distinct (6 + 6 = 12 > 10 held).
+        let mut oco_a = make_oco("oco-a", None, 6, "new");
+        oco_a.legs.push(make_oco("ca", Some("oco-a"), 6, "held"));
+        let mut oco_b = make_oco("oco-b", None, 6, "new");
+        oco_b.legs.push(make_oco("cb", Some("oco-b"), 6, "held"));
+        ctx.open_orders = vec![oco_a, oco_b];
+        ctx.exclude_order_id = Some("ca".to_string());
+        let mut sell_five = base_order("AAPL", OrderSide::Sell, "5");
+        sell_five.limit_price = Some(FixedDecimal::from_i64(175).unwrap());
+        sell_five.position_intent = Some(PositionIntent::SellToClose);
+        let d_distinct = evaluate_pre_trade_policy(&sell_five, &ctx);
+        assert!(!d_distinct.allowed);
+        assert!(d_distinct
+            .rejection_reasons
+            .iter()
+            .any(|r| r.contains("closing_oversell_prevention")));
+        // Replacing `ca` only frees `oco-a` (6 shares), leaving `oco-b` (6 shares) -> 4 unencumbered.
+        let mut sell_four = base_order("AAPL", OrderSide::Sell, "4");
+        sell_four.limit_price = Some(FixedDecimal::from_i64(175).unwrap());
+        sell_four.position_intent = Some(PositionIntent::SellToClose);
+        assert!(evaluate_pre_trade_policy(&sell_four, &ctx).allowed);
     }
 }
