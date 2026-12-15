@@ -8,9 +8,9 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use gateway_core::{
     canonicalize_symbol, is_occ_option_symbol, Account, Asset, AssetClass, ExecutionEnvironment,
-    Fill, FillFilter, FixedDecimal, GatewayError, HealthStatus, Order, OrderClass, OrderFilter,
-    OrderRequest, OrderSide, OrderStatus, OrderType, PluginCapabilities, Position, PositionIntent,
-    ReplaceOrderRequest, TimeInForce,
+    Fill, FillFilter, FixedDecimal, GatewayError, HealthStatus, MarketClock, Order, OrderClass,
+    OrderFilter, OrderRequest, OrderSide, OrderStatus, OrderType, PluginCapabilities, Position,
+    PositionIntent, ReplaceOrderRequest, TimeInForce,
 };
 use gateway_plugin_sdk::{
     BrokerPlugin, PluginMetadata, PluginRegistry, PluginTransport, PLUGIN_PROTOCOL_VERSION,
@@ -162,6 +162,24 @@ impl BrokerPlugin for TestExchangePlugin {
             capabilities: self.capabilities.clone(),
             credential_fields: Vec::new(),
         }
+    }
+
+    fn has_explicit_clock_override(&self) -> bool {
+        true
+    }
+
+    async fn get_clock(&self) -> Result<MarketClock, GatewayError> {
+        Ok(MarketClock {
+            timestamp_utc: "2026-12-08T15:00:00Z".to_string(),
+            is_open: true,
+            next_open_utc: "2026-12-09T14:30:00Z".to_string(),
+            next_close_utc: "2026-12-08T21:00:00Z".to_string(),
+            session_phase: "regular".to_string(),
+            can_trade_equities: true,
+            can_trade_options: true,
+            is_extended_hours: false,
+            schedule_mode: "23_5".to_string(),
+        })
     }
 
     async fn health(&self) -> Result<HealthStatus, GatewayError> {
