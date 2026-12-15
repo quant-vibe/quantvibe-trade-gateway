@@ -1256,3 +1256,155 @@ async fn get_latest_quotes_alpaca_binary_protobuf_and_json_e2e() {
     assert_eq!(payload["quotes"]["BRK-B"]["timestamp_utc"], "2026-12-07T09:10:00Z");
     assert_eq!(payload["quotes"]["NVDA"]["timestamp_utc"], "2026-12-07T09:10:05Z");
 }
+
+#[tokio::test]
+async fn after_hours_allows_rth_queued_oco_protective_exit_e2e() {
+    let dir = tempdir().unwrap();
+    let papersim = Arc::new(PaperSimPlugin::new(FixedDecimal::from_i64(100_000).unwrap()));
+    // 1. Open an equity position during RTH (Mon 11:00 ET == 2026-12-07T16:00:00Z)
+    papersim
+        .set_clock_utc(Some(parse_utc("2026-12-07T16:00:00Z")))
+        .await;
+
+    let registry = PluginRegistry::new("papersim");
+    registry.register(papersim.clone()).unwrap();
+
+    let mut cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
+    cfg.enforce_market_hours = true;
+    cfg.risk_policy.require_bracket_on_entry = false;
+    let state = GatewayState::new(cfg, registry).unwrap();
+
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+
+    // Buy 5 shares of BRK.B during RTH with marketable limit above $450 mark so it fills immediately
+    let buy_resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "BRK.B",
+            "side": "buy",
+            "order_type": "limit",
+            "time_in_force": "day",
+            "qty": "5",
+            "limit_price": "455.00",
+            "extended_hours": false,
+            "client_order_id": "rth-open-brk-5"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let buy_status = buy_resp.status();
+    let buy_body: Value = buy_resp.json().await.unwrap();
+    assert!(
+        buy_status.is_success(),
+        "expected RTH buy to fill, got {buy_status}: {buy_body}"
+    );
+
+    // 2. Move clock to After-Hours (Tue 18:47 ET == 2026-12-15T23:47:53Z)
+    papersim
+        .set_clock_utc(Some(parse_utc("2026-12-15T23:47:53Z")))
+        .await;
+
+    // 3. Submit strictly risk-reducing GTC OCO protective exit (extended_hours=false) -> ALLOWED!
+    let oco_resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "BRK.B",
+            "side": "sell",
+            "order_type": "limit",
+            "order_class": "oco",
+            "time_in_force": "gtc",
+            "qty": "5",
+            "limit_price": "475.00",
+            "extended_hours": false,
+            "position_intent": "sell_to_close",
+            "take_profit": { "limit_price": "475.00" },
+            "stop_loss": { "stop_price": "430.00" },
+            "client_order_id": "after-hours-rth-oco-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let oco_status = oco_resp.status();
+    let oco_body: Value = oco_resp.json().await.unwrap();
+    assert!(
+        oco_status.is_success(),
+        "expected after-hours RTH-queued GTC OCO exit to succeed, got {oco_status}: {oco_body}"
+    );
+    assert_eq!(oco_body["order_class"], "oco");
+    assert_eq!(oco_body["extended_hours"], false);
+
+    // Cancel the OCO so subsequent rejection tests have available position qty
+    let oco_id = oco_body["id"].as_str().unwrap();
+    assert!(http
+        .delete(format!("{base}/v1/orders/{oco_id}"))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+
+    // 4. Accidental DAY Simple Limit sell missing extended_hours=true -> 422 extended_hours_required!
+    let bad_day_sell = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "BRK.B",
+            "side": "sell",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "5",
+            "limit_price": "455.00",
+            "extended_hours": false,
+            "position_intent": "sell_to_close",
+            "client_order_id": "after-hours-day-simple-no-ext"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_day_sell.status(), 422);
+    let bad_day_body: Value = bad_day_sell.json().await.unwrap();
+    assert!(
+        bad_day_body["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("extended_hours_required"),
+        "unexpected detail: {bad_day_body}"
+    );
+
+    // 5. OCO with extended_hours=true -> 422 extended_hours_simple_only!
+    let bad_ext_oco = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "BRK.B",
+            "side": "sell",
+            "order_type": "limit",
+            "order_class": "oco",
+            "time_in_force": "day",
+            "qty": "5",
+            "limit_price": "475.00",
+            "extended_hours": true,
+            "position_intent": "sell_to_close",
+            "take_profit": { "limit_price": "475.00" },
+            "stop_loss": { "stop_price": "430.00" },
+            "client_order_id": "after-hours-oco-ext-true"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ext_oco.status(), 422);
+    let bad_ext_body: Value = bad_ext_oco.json().await.unwrap();
+    assert!(
+        bad_ext_body["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("extended_hours_simple_only"),
+        "unexpected detail: {bad_ext_body}"
+    );
+}
