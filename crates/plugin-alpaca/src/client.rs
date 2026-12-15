@@ -534,6 +534,19 @@ impl BrokerPlugin for AlpacaPlugin {
         map_alpaca_order(wire, &self.config.plugin_id)
     }
 
+    async fn get_order(&self, order_id: &str) -> Result<Option<Order>, GatewayError> {
+        let clean = order_id.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let secrets = self.secrets();
+        match self.client.get_order(clean).await {
+            Ok(wire) => Ok(Some(map_alpaca_order(wire, &self.config.plugin_id)?)),
+            Err(AlpacaError::NotFound(_)) => Ok(None),
+            Err(other) => Err(map_alpaca_error(other, &secrets)),
+        }
+    }
+
     async fn get_order_by_client_id(
         &self,
         client_order_id: &str,
