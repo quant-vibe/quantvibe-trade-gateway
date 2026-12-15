@@ -596,18 +596,7 @@ impl FillCallbackRegistry {
     }
 }
 
-/// Recursively locate an order by broker `order_id` across top-level orders and nested `legs`.
-pub fn find_order_recursive<'a>(orders: &'a [Order], target_id: &str) -> Option<&'a Order> {
-    for o in orders {
-        if o.id == target_id {
-            return Some(o);
-        }
-        if let Some(found) = find_order_recursive(&o.legs, target_id) {
-            return Some(found);
-        }
-    }
-    None
-}
+pub use gateway_plugin_sdk::find_order_recursive;
 
 /// Determine whether a filled order already has active closing child legs on the broker
 /// (e.g., native Alpaca bracket take-profit / stop-loss legs).

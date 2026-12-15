@@ -14,8 +14,8 @@ pub mod registry;
 pub mod stdio_proto;
 
 pub use contract::{
-    BrokerPlugin, CredentialFieldSpec, PluginManifest, PluginMetadata, PluginTransport,
-    TradeUpdatesStreamSpec, PLUGIN_PROTOCOL_VERSION,
+    find_order_recursive, BrokerPlugin, CredentialFieldSpec, PluginManifest, PluginMetadata,
+    PluginTransport, TradeUpdatesStreamSpec, PLUGIN_PROTOCOL_VERSION,
 };
 #[cfg(feature = "native")]
 pub use http_proto::{validate_http_plugin_url, HttpProtobufPlugin};

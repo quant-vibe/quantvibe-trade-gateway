@@ -381,8 +381,9 @@ pub trait BrokerPlugin: Send + Sync {
     ) -> Result<Order, GatewayError>;
 
     /// Look up an existing order by broker order ID (`GET /v1/orders/{id}`, `Ok(None)` if not found).
-    /// Default implementation scans `list_orders(status="all")` so plugins without a dedicated
-    /// single-order lookup endpoint stay compliant without returning `405`.
+    /// Default implementation scans `list_orders(status="all", limit=500)` recursively across
+    /// nested bracket/OCO/OTO `legs` so plugins without a dedicated single-order lookup endpoint
+    /// stay compliant without returning `405`.
     async fn get_order(&self, order_id: &str) -> Result<Option<Order>, GatewayError> {
         let target = order_id.trim();
         if target.is_empty() {
@@ -391,11 +392,11 @@ pub trait BrokerPlugin: Send + Sync {
         let orders = self
             .list_orders(&OrderFilter {
                 status: Some("all".to_string()),
-                limit: None,
+                limit: Some(500),
                 symbols: Vec::new(),
             })
             .await?;
-        Ok(orders.into_iter().find(|o| o.id.trim() == target))
+        Ok(find_order_recursive(&orders, target).cloned())
     }
 
     /// Look up an existing order by idempotent `client_order_id` (`Ok(None)` if not found).
@@ -409,6 +410,23 @@ pub trait BrokerPlugin: Send + Sync {
     fn trade_updates_stream(&self) -> Option<TradeUpdatesStreamSpec> {
         None
     }
+}
+
+/// Recursively locate an order by trimmed broker `order_id` across top-level orders and nested `legs`.
+pub fn find_order_recursive<'a>(orders: &'a [Order], target_id: &str) -> Option<&'a Order> {
+    let clean = target_id.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    for order in orders {
+        if order.id.trim() == clean {
+            return Some(order);
+        }
+        if let Some(found) = find_order_recursive(&order.legs, clean) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// Optional real-time broker WebSocket stream descriptor for push trade/fill updates.
