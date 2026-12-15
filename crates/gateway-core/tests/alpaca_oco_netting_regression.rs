@@ -461,3 +461,88 @@ fn oco_netting_permutations_and_zero_mark_and_shortable_and_single_leg_hydration
     assert_eq!(merged.take_profit.map(|t| t.limit_price), Some(fd("170")));
     assert!(merged.stop_loss.is_none());
 }
+
+#[test]
+fn partially_filled_bracket_encumbers_filled_qty_without_phantom_short_and_unfilled_bracket_encumbers_zero(
+) {
+    let make_bracket = |filled: &str| {
+        let mut tp = oco_leg(
+            "brk-tp",
+            OrderType::Limit,
+            "10",
+            Some("170"),
+            None,
+            Some("brk-entry"),
+            "held",
+        );
+        tp.order_class = OrderClass::Bracket;
+        let mut sl = oco_leg(
+            "brk-sl",
+            OrderType::Stop,
+            "10",
+            None,
+            Some("135"),
+            Some("brk-entry"),
+            "held",
+        );
+        sl.order_class = OrderClass::Bracket;
+        let mut entry = oco_leg(
+            "brk-entry",
+            OrderType::Limit,
+            "10",
+            Some("150"),
+            None,
+            None,
+            if filled == "0" {
+                "new"
+            } else {
+                "partially_filled"
+            },
+        );
+        entry.side = OrderSide::Buy;
+        entry.order_class = OrderClass::Bracket;
+        entry.filled_qty = fd(filled);
+        entry.status = if filled == "0" {
+            OrderStatus::New
+        } else {
+            OrderStatus::PartiallyFilled
+        };
+        entry.legs = vec![tp, sl];
+        entry
+    };
+
+    // 1. Partially-filled bracket BUY 10 (filled_qty = 4) with nested Held SELL 10 TP/SL:
+    //    - Positions hold Long 4 ($600).
+    //    - Nested legs encumber 4 shares -> extra SELL 4 is blocked!
+    //    - compute_current_invested_usd counts Long 4 ($600) + Buy remaining 6 ($900) = $1500,
+    //      with ZERO phantom short on the still-unfilled 6 shares of the nested SELL 10 legs!
+    let partial_ctx = make_ctx(vec![aapl_pos("4", "150", "600")], vec![make_bracket("4")]);
+    let rogue_sell = sell_close_req("4", "155");
+    let partial_decision = evaluate_pre_trade_policy(&rogue_sell, &partial_ctx);
+    assert!(
+        partial_decision
+            .rejection_reasons
+            .iter()
+            .any(|r| r.contains("closing_oversell_prevention") && r.contains("0 available of 4 held")),
+        "expected extra SELL 4 against partially-filled bracket's 4 filled shares to be blocked, got {:?}",
+        partial_decision.rejection_reasons
+    );
+    let partial_invested =
+        compute_current_invested_usd(&partial_ctx.positions, &partial_ctx.open_orders, None)
+            .unwrap();
+    assert_eq!(partial_invested, fd("1500"));
+
+    // 2. Completely unfilled bracket BUY 10 (filled_qty = 0) with nested Held SELL 10 TP/SL
+    //    must encumber 0 existing shares so an unrelated SELL 4 against Long 4 is allowed.
+    let unfilled_ctx = make_ctx(vec![aapl_pos("4", "150", "600")], vec![make_bracket("0")]);
+    let unfilled_decision = evaluate_pre_trade_policy(&rogue_sell, &unfilled_ctx);
+    assert!(
+        unfilled_decision.rejection_reasons.is_empty(),
+        "unfilled bracket Held legs must encumber 0 existing shares, got {:?}",
+        unfilled_decision.rejection_reasons
+    );
+    let unfilled_invested =
+        compute_current_invested_usd(&unfilled_ctx.positions, &unfilled_ctx.open_orders, None)
+            .unwrap();
+    assert_eq!(unfilled_invested, fd("2100"));
+}

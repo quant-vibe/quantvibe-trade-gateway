@@ -384,15 +384,119 @@ fn canonical_position_net_key(asset_class: &AssetClass, symbol: &str) -> String 
 }
 
 fn oco_group_id(order: &Order) -> Option<&str> {
+    oco_group_id_with_inherited(order, None)
+}
+
+fn oco_group_id_with_inherited<'a>(
+    order: &'a Order,
+    inherited_parent_id: Option<&'a str>,
+) -> Option<&'a str> {
     order
         .parent_order_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| inherited_parent_id.map(str::trim).filter(|s| !s.is_empty()))
         .or_else(|| {
             (order.order_class == OrderClass::Oco && !order.id.trim().is_empty())
                 .then_some(order.id.trim())
         })
+}
+
+struct EffectiveOpenOrder<'a> {
+    order: &'a Order,
+    rem_qty: Option<FixedDecimal>,
+    inherited_parent_id: Option<&'a str>,
+}
+
+fn order_remaining_qty(ord: &Order) -> Option<FixedDecimal> {
+    ord.qty
+        .and_then(|q| q.checked_sub(ord.filled_qty).ok())
+        .map(|q| q.max_val(FixedDecimal::ZERO))
+}
+
+/// Flatten top-level open orders together with nested contingent legs so partially filled
+/// `Bracket`/`Oto` exits encumber up to `parent.filled_qty`, while completely unfilled
+/// `Bracket`/`Oto` `Held` legs remain excluded.
+fn collect_effective_open_orders<'a>(open_orders: &'a [Order]) -> Vec<EffectiveOpenOrder<'a>> {
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
+
+    for ord in open_orders {
+        if ord.status.is_terminal() {
+            continue;
+        }
+        let id = ord.id.trim();
+        if !id.is_empty() && !seen_ids.insert(id) {
+            continue;
+        }
+        out.push(EffectiveOpenOrder {
+            order: ord,
+            rem_qty: order_remaining_qty(ord),
+            inherited_parent_id: None,
+        });
+    }
+
+    for ord in open_orders {
+        if ord.status.is_terminal() || ord.legs.is_empty() {
+            continue;
+        }
+        collect_nested_open_legs(ord, None, &mut seen_ids, &mut out);
+    }
+
+    out
+}
+
+fn collect_nested_open_legs<'a>(
+    parent: &'a Order,
+    parent_cap: Option<FixedDecimal>,
+    seen_ids: &mut std::collections::BTreeSet<&'a str>,
+    out: &mut Vec<EffectiveOpenOrder<'a>>,
+) {
+    let next_cap = if matches!(parent.order_class, OrderClass::Bracket | OrderClass::Oto) {
+        if !parent.filled_qty.is_positive() {
+            return;
+        }
+        Some(match parent_cap {
+            Some(c) => c.min_val(parent.filled_qty),
+            None => parent.filled_qty,
+        })
+    } else {
+        parent_cap
+    };
+    let parent_id = {
+        let id = parent.id.trim();
+        (!id.is_empty()).then_some(id)
+    };
+
+    for leg in &parent.legs {
+        if leg.status.is_terminal() {
+            continue;
+        }
+        let leg_id = leg.id.trim();
+        if !leg_id.is_empty() && !seen_ids.insert(leg_id) {
+            continue;
+        }
+        let raw_rem = order_remaining_qty(leg);
+        let eff_rem = match next_cap {
+            Some(cap) => {
+                let capped = raw_rem.map(|r| r.min_val(cap)).unwrap_or(cap);
+                if !capped.is_positive() {
+                    continue;
+                }
+                Some(capped)
+            }
+            None => raw_rem,
+        };
+        out.push(EffectiveOpenOrder {
+            order: leg,
+            rem_qty: eff_rem,
+            inherited_parent_id: parent_id,
+        });
+        if !leg.legs.is_empty() {
+            collect_nested_open_legs(leg, next_cap, seen_ids, out);
+        }
+    }
 }
 
 /// Tracks remaining held quantities while scanning non-terminal open orders so cumulative
@@ -421,7 +525,12 @@ impl OpenOrderNetter {
     }
 
     /// Returns the portion of `rem_qty` that is NOT covered by remaining held position quantity.
-    fn opening_qty_for_order(&mut self, ord: &Order, rem_qty: FixedDecimal) -> FixedDecimal {
+    fn opening_qty_for_order_with_group(
+        &mut self,
+        ord: &Order,
+        rem_qty: FixedDecimal,
+        inherited_parent_id: Option<&str>,
+    ) -> FixedDecimal {
         if !rem_qty.is_positive() {
             return FixedDecimal::ZERO;
         }
@@ -444,7 +553,8 @@ impl OpenOrderNetter {
             OrderSide::Buy => 0u8,
             OrderSide::Sell => 1u8,
         };
-        let parent_key = oco_group_id(ord).map(|pid| (pid.to_string(), sym_key.clone(), side_disc));
+        let parent_key = oco_group_id_with_inherited(ord, inherited_parent_id)
+            .map(|pid| (pid.to_string(), sym_key.clone(), side_disc));
         let prev_oco_seen = parent_key
             .as_ref()
             .and_then(|k| self.oco_seen_max.get(k).copied())
@@ -522,10 +632,8 @@ fn encumbered_short_call_shares(
     }
 
     let mut netter = OpenOrderNetter::from_positions(positions);
-    for ord in open_orders {
-        if ord.status.is_terminal() {
-            continue;
-        }
+    for effective in collect_effective_open_orders(open_orders) {
+        let ord = effective.order;
         if exclude_order_id
             .map(str::trim)
             .is_some_and(|ex| !ex.is_empty() && ex == ord.id.trim())
@@ -541,14 +649,11 @@ fn encumbered_short_call_shares(
         if parsed.option_type != "CALL" || !occ_matches_target(&parsed, equity_or_occ) {
             continue;
         }
-        let Some(rem_qty) = ord
-            .qty
-            .and_then(|q| q.checked_sub(ord.filled_qty).ok())
-            .filter(|q| q.is_positive())
-        else {
+        let Some(rem_qty) = effective.rem_qty.filter(|q| q.is_positive()) else {
             continue;
         };
-        let opening_contracts = netter.opening_qty_for_order(ord, rem_qty);
+        let opening_contracts =
+            netter.opening_qty_for_order_with_group(ord, rem_qty, effective.inherited_parent_id);
         if opening_contracts.is_positive() {
             let shares = opening_contracts.checked_mul(hundred).unwrap_or(max_dec);
             encumbered = encumbered.checked_add(shares).unwrap_or(max_dec);
@@ -677,8 +782,9 @@ fn sibling_deduped_open_closing_qty(
     let mut unlinked = FixedDecimal::ZERO;
     let mut by_parent: std::collections::BTreeMap<String, FixedDecimal> =
         std::collections::BTreeMap::new();
-    for ord in open_orders {
-        if ord.status.is_terminal() || ord.side != side {
+    for effective in collect_effective_open_orders(open_orders) {
+        let ord = effective.order;
+        if ord.side != side {
             continue;
         }
         if excluded_id.is_some_and(|ex| ex == ord.id.trim()) {
@@ -693,14 +799,10 @@ fn sibling_deduped_open_closing_qty(
         if canonical_position_net_key(&ord.asset_class, &ord.symbol) != target_key {
             continue;
         }
-        let Some(rem_qty) = ord
-            .qty
-            .and_then(|q| q.checked_sub(ord.filled_qty).ok())
-            .filter(|q| q.is_positive())
-        else {
+        let Some(rem_qty) = effective.rem_qty.filter(|q| q.is_positive()) else {
             continue;
         };
-        if let Some(pid) = oco_group_id(ord) {
+        if let Some(pid) = oco_group_id_with_inherited(ord, effective.inherited_parent_id) {
             if excluded_parent.as_deref() == Some(pid) {
                 continue;
             }
@@ -890,8 +992,9 @@ fn compute_invested_usd_impl(
     }
 
     let mut netter = OpenOrderNetter::from_positions(positions);
-    for ord in open_orders {
-        if ord.status.is_terminal() || !matches_target(&ord.symbol, &ord.asset_class) {
+    for effective in collect_effective_open_orders(open_orders) {
+        let ord = effective.order;
+        if !matches_target(&ord.symbol, &ord.asset_class) {
             continue;
         }
         if exclude_order_id
@@ -900,12 +1003,13 @@ fn compute_invested_usd_impl(
         {
             continue;
         }
-        let opening_qty = match ord.qty {
-            Some(q) => {
-                let rem = q
-                    .checked_sub(ord.filled_qty)
-                    .map_err(|_| format!("open order {} remaining qty overflow", ord.id))?;
-                let open_q = netter.opening_qty_for_order(ord, rem);
+        let opening_qty = match effective.rem_qty {
+            Some(rem) => {
+                let open_q = netter.opening_qty_for_order_with_group(
+                    ord,
+                    rem,
+                    effective.inherited_parent_id,
+                );
                 if !open_q.is_positive() {
                     continue;
                 }
