@@ -2412,6 +2412,31 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                         ),
                     );
                     session_ok = false;
+                } else if risk_reducing
+                    && !order.extended_hours
+                    && ((order.order_class == OrderClass::Oco
+                        && order.order_type == OrderType::Limit
+                        && matches!(order.time_in_force, TimeInForce::Day | TimeInForce::Gtc))
+                        || (order.order_class == OrderClass::Simple
+                            && (matches!(
+                                order.order_type,
+                                OrderType::Stop | OrderType::StopLimit | OrderType::TrailingStop
+                            ) || (order.order_type == OrderType::Limit
+                                && order.time_in_force == TimeInForce::Gtc))))
+                {
+                    // Strictly risk-reducing RTH-queued protective exit orders (atomic GTC/DAY OCO
+                    // take-profit + stop-loss, protective stops, or GTC RTH closing limits) cannot
+                    // set `extended_hours=true` on Alpaca and queue cleanly for regular market hours,
+                    // matching the `closed`/`maintenance_break` risk-reducing close rule while still
+                    // rejecting accidental DAY Simple Limit/Market closes missing `extended_hours=true`.
+                    record(
+                        "market_hours",
+                        true,
+                        format!(
+                            "allowing strictly risk-reducing RTH-queued protective exit order during {phase}"
+                        ),
+                    );
+                    session_ok = false;
                 } else if !ctx.config.allow_extended_hours {
                     session_ok = false;
                     record(
@@ -4224,6 +4249,310 @@ mod tests {
             "expected extended_hours_whole_shares in no-clock fallback, got {:?}",
             d_notional.rejection_reasons
         );
+    }
+
+    #[test]
+    fn extended_hours_allows_rth_queued_protective_exits_and_blocks_unsafe_orders() {
+        use crate::types::{StopLossSpec, TakeProfitSpec};
+
+        for phase in ["pre_market", "after_hours", "overnight"] {
+            for allow_ext in [true, false] {
+                let mut ctx = PolicyContext {
+                    config: RiskPolicyConfig {
+                        allow_extended_hours: allow_ext,
+                        require_bracket_on_entry: true,
+                        max_order_notional: FixedDecimal::from_i64(50_000).unwrap(),
+                        max_single_position_pct: FixedDecimal::from_str_exact("0.50").unwrap(),
+                        ..RiskPolicyConfig::default()
+                    },
+                    live_locks: LiveSafetyLocks::default(),
+                    plugin_environment: ExecutionEnvironment::Paper,
+                    kill_switch: KillSwitchState::default(),
+                    account: sample_account(ExecutionEnvironment::Paper),
+                    positions: vec![
+                        Position {
+                            symbol: "SPXU".to_string(),
+                            broker_symbol: "SPXU".to_string(),
+                            asset_class: AssetClass::UsEquity,
+                            qty: FixedDecimal::from_i64(5).unwrap(),
+                            avg_entry_price: FixedDecimal::from_i64(20).unwrap(),
+                            current_price: FixedDecimal::from_i64(20).unwrap(),
+                            market_value: FixedDecimal::from_i64(100).unwrap(),
+                            unrealized_pl: FixedDecimal::ZERO,
+                            cost_basis: None,
+                        },
+                        Position {
+                            symbol: "SPXU261218C00025000".to_string(),
+                            broker_symbol: "SPXU261218C00025000".to_string(),
+                            asset_class: AssetClass::UsOption,
+                            qty: FixedDecimal::from_i64(2).unwrap(),
+                            avg_entry_price: FixedDecimal::from_i64(2).unwrap(),
+                            current_price: FixedDecimal::from_i64(2).unwrap(),
+                            market_value: FixedDecimal::from_i64(400).unwrap(),
+                            unrealized_pl: FixedDecimal::ZERO,
+                            cost_basis: None,
+                        },
+                    ],
+                    asset: Some(Asset {
+                        symbol: "SPXU".to_string(),
+                        broker_symbol: "SPXU".to_string(),
+                        asset_class: AssetClass::UsEquity,
+                        name: "SPXU".to_string(),
+                        exchange: "ARCA".to_string(),
+                        status: "active".to_string(),
+                        tradable: true,
+                        marginable: true,
+                        shortable: true,
+                        easy_to_borrow: true,
+                        fractionable: true,
+                        overnight_tradable: false,
+                    }),
+                    daily_pnl: FixedDecimal::ZERO,
+                    orders_submitted_today: 0,
+                    reference_price: Some(FixedDecimal::from_i64(20).unwrap()),
+                    market_clock: Some(MarketClock {
+                        timestamp_utc: "2026-12-15T23:47:53Z".to_string(),
+                        is_open: false,
+                        next_open_utc: "2026-12-16T14:30:00Z".to_string(),
+                        next_close_utc: "2026-12-16T21:00:00Z".to_string(),
+                        session_phase: phase.to_string(),
+                        can_trade_equities: true,
+                        can_trade_options: false,
+                        is_extended_hours: true,
+                        schedule_mode: "23_5".to_string(),
+                    }),
+                    open_orders: Vec::new(),
+                    exclude_order_id: None,
+                    wash_sale_cooldowns: Vec::new(),
+                };
+
+                // 1. New strictly risk-reducing GTC OCO exit (extended_hours=false) -> ALLOWED
+                //    in pre_market/after_hours/overnight regardless of allow_extended_hours!
+                let mut oco_exit = base_order("SPXU", OrderSide::Sell, "5");
+                oco_exit.position_intent = Some(PositionIntent::SellToClose);
+                oco_exit.order_class = OrderClass::Oco;
+                oco_exit.time_in_force = TimeInForce::Gtc;
+                oco_exit.extended_hours = false;
+                oco_exit.limit_price = Some(FixedDecimal::from_i64(22).unwrap());
+                oco_exit.take_profit = Some(TakeProfitSpec {
+                    limit_price: FixedDecimal::from_i64(22).unwrap(),
+                });
+                oco_exit.stop_loss = Some(StopLossSpec {
+                    stop_price: FixedDecimal::from_i64(18).unwrap(),
+                    limit_price: None,
+                });
+                let d_oco = evaluate_pre_trade_policy(&oco_exit, &ctx);
+                assert!(
+                    d_oco.allowed,
+                    "expected GTC OCO protective exit allowed in {phase} (allow_ext={allow_ext}), got {:?}",
+                    d_oco.rejection_reasons
+                );
+
+                // 2. Standalone protective Stop, StopLimit, TrailingStop, and GTC Limit close -> ALLOWED!
+                let mut stop_exit = base_order("SPXU", OrderSide::Sell, "5");
+                stop_exit.position_intent = Some(PositionIntent::SellToClose);
+                stop_exit.order_type = OrderType::Stop;
+                stop_exit.time_in_force = TimeInForce::Gtc;
+                stop_exit.extended_hours = false;
+                stop_exit.limit_price = None;
+                stop_exit.stop_price = Some(FixedDecimal::from_i64(18).unwrap());
+                assert!(
+                    evaluate_pre_trade_policy(&stop_exit, &ctx).allowed,
+                    "Stop close must be allowed in {phase}"
+                );
+
+                let mut stop_lim_exit = stop_exit.clone();
+                stop_lim_exit.order_type = OrderType::StopLimit;
+                stop_lim_exit.limit_price = Some(FixedDecimal::from_str_exact("17.90").unwrap());
+                assert!(
+                    evaluate_pre_trade_policy(&stop_lim_exit, &ctx).allowed,
+                    "StopLimit close must be allowed in {phase}"
+                );
+
+                let mut trail_exit = base_order("SPXU", OrderSide::Sell, "5");
+                trail_exit.position_intent = Some(PositionIntent::SellToClose);
+                trail_exit.order_type = OrderType::TrailingStop;
+                trail_exit.time_in_force = TimeInForce::Day;
+                trail_exit.extended_hours = false;
+                trail_exit.limit_price = None;
+                trail_exit.trail_percent = Some(FixedDecimal::from_i64(5).unwrap());
+                assert!(
+                    evaluate_pre_trade_policy(&trail_exit, &ctx).allowed,
+                    "TrailingStop close must be allowed in {phase}"
+                );
+
+                let mut gtc_lim_exit = base_order("SPXU", OrderSide::Sell, "5");
+                gtc_lim_exit.position_intent = Some(PositionIntent::SellToClose);
+                gtc_lim_exit.order_type = OrderType::Limit;
+                gtc_lim_exit.time_in_force = TimeInForce::Gtc;
+                gtc_lim_exit.extended_hours = false;
+                gtc_lim_exit.limit_price = Some(FixedDecimal::from_i64(22).unwrap());
+                assert!(
+                    evaluate_pre_trade_policy(&gtc_lim_exit, &ctx).allowed,
+                    "GTC Limit close must be allowed in {phase}"
+                );
+
+                // 3. OCO with extended_hours=true -> STILL REJECTED!
+                let mut oco_ext = oco_exit.clone();
+                oco_ext.extended_hours = true;
+                oco_ext.time_in_force = TimeInForce::Day;
+                let d_oco_ext = evaluate_pre_trade_policy(&oco_ext, &ctx);
+                assert!(!d_oco_ext.allowed);
+                if allow_ext {
+                    assert!(d_oco_ext
+                        .rejection_reasons
+                        .iter()
+                        .any(|r| r.contains("extended_hours_simple_only")));
+                }
+
+                // 4. Opening BUY (not risk_reducing) with GTC + extended_hours=false -> STILL REJECTED!
+                let mut open_gtc = base_order("SPXU", OrderSide::Buy, "5");
+                open_gtc.time_in_force = TimeInForce::Gtc;
+                open_gtc.extended_hours = false;
+                open_gtc.limit_price = Some(FixedDecimal::from_i64(20).unwrap());
+                let d_open = evaluate_pre_trade_policy(&open_gtc, &ctx);
+                assert!(!d_open.allowed);
+                if allow_ext {
+                    assert!(d_open
+                        .rejection_reasons
+                        .iter()
+                        .any(|r| r.contains("extended_hours_required")));
+                }
+
+                // 5. Oversell OCO (qty=6 > held=5 -> NOT risk_reducing) -> STILL REJECTED!
+                let mut oversell_oco = oco_exit.clone();
+                oversell_oco.qty = Some(FixedDecimal::from_i64(6).unwrap());
+                let d_over = evaluate_pre_trade_policy(&oversell_oco, &ctx);
+                assert!(!d_over.allowed);
+                if allow_ext {
+                    assert!(d_over
+                        .rejection_reasons
+                        .iter()
+                        .any(|r| r.contains("extended_hours_required")));
+                }
+
+                // 6. Accidental DAY Simple Limit & DAY Simple Market close missing extended_hours=true -> STILL REJECTED!
+                let mut day_lim_close = base_order("SPXU", OrderSide::Sell, "5");
+                day_lim_close.position_intent = Some(PositionIntent::SellToClose);
+                day_lim_close.order_type = OrderType::Limit;
+                day_lim_close.time_in_force = TimeInForce::Day;
+                day_lim_close.extended_hours = false;
+                day_lim_close.limit_price = Some(FixedDecimal::from_i64(20).unwrap());
+                let d_day_lim = evaluate_pre_trade_policy(&day_lim_close, &ctx);
+                assert!(!d_day_lim.allowed);
+                if allow_ext {
+                    assert!(d_day_lim
+                        .rejection_reasons
+                        .iter()
+                        .any(|r| r.contains("extended_hours_required")));
+                }
+
+                let mut day_mkt_close = day_lim_close.clone();
+                day_mkt_close.order_type = OrderType::Market;
+                day_mkt_close.limit_price = None;
+                let d_day_mkt = evaluate_pre_trade_policy(&day_mkt_close, &ctx);
+                assert!(!d_day_mkt.allowed);
+                if allow_ext {
+                    assert!(d_day_mkt
+                        .rejection_reasons
+                        .iter()
+                        .any(|r| r.contains("extended_hours_required")));
+                }
+
+                // 7. Risk-reducing US Option close -> STILL REJECTED with options_regular_hours_only!
+                ctx.asset = None;
+                let mut opt_close = base_order("SPXU261218C00025000", OrderSide::Sell, "1");
+                opt_close.asset_class = Some(AssetClass::UsOption);
+                opt_close.position_intent = Some(PositionIntent::SellToClose);
+                opt_close.order_type = OrderType::Stop;
+                opt_close.time_in_force = TimeInForce::Gtc;
+                opt_close.extended_hours = false;
+                opt_close.limit_price = None;
+                opt_close.stop_price = Some(FixedDecimal::from_str_exact("1.50").unwrap());
+                let d_opt = evaluate_pre_trade_policy(&opt_close, &ctx);
+                assert!(!d_opt.allowed);
+                assert!(d_opt
+                    .rejection_reasons
+                    .iter()
+                    .any(|r| r.contains("options_regular_hours_only")));
+
+                // 8. Sell Bracket / Oto (can re-open opposite-side risk via child legs),
+                //    Simple Market+GTC, and OCO with Market or IOC MUST ALL be rejected!
+                let mut sell_bracket = base_order("SPXU", OrderSide::Sell, "5");
+                sell_bracket.position_intent = Some(PositionIntent::SellToClose);
+                sell_bracket.order_class = OrderClass::Bracket;
+                sell_bracket.order_type = OrderType::Limit;
+                sell_bracket.time_in_force = TimeInForce::Gtc;
+                sell_bracket.extended_hours = false;
+                sell_bracket.limit_price = Some(FixedDecimal::from_i64(20).unwrap());
+                sell_bracket.take_profit = Some(TakeProfitSpec {
+                    limit_price: FixedDecimal::from_i64(18).unwrap(),
+                });
+                sell_bracket.stop_loss = Some(StopLossSpec {
+                    stop_price: FixedDecimal::from_i64(22).unwrap(),
+                    limit_price: None,
+                });
+                let d_br = evaluate_pre_trade_policy(&sell_bracket, &ctx);
+                assert!(!d_br.allowed, "Sell Bracket GTC must be rejected in {phase}");
+                if allow_ext {
+                    assert!(d_br
+                        .rejection_reasons
+                        .iter()
+                        .any(|r| r.contains("extended_hours_required")));
+                }
+
+                let mut sell_oto = sell_bracket.clone();
+                sell_oto.order_class = OrderClass::Oto;
+                sell_oto.stop_loss = None;
+                let d_oto = evaluate_pre_trade_policy(&sell_oto, &ctx);
+                assert!(!d_oto.allowed, "Sell Oto GTC must be rejected in {phase}");
+                if allow_ext {
+                    assert!(d_oto
+                        .rejection_reasons
+                        .iter()
+                        .any(|r| r.contains("extended_hours_required")));
+                }
+
+                let mut gtc_mkt = base_order("SPXU", OrderSide::Sell, "5");
+                gtc_mkt.position_intent = Some(PositionIntent::SellToClose);
+                gtc_mkt.order_class = OrderClass::Simple;
+                gtc_mkt.order_type = OrderType::Market;
+                gtc_mkt.time_in_force = TimeInForce::Gtc;
+                gtc_mkt.extended_hours = false;
+                gtc_mkt.limit_price = None;
+                let d_gmkt = evaluate_pre_trade_policy(&gtc_mkt, &ctx);
+                assert!(!d_gmkt.allowed, "Simple Market+GTC must be rejected in {phase}");
+                if allow_ext {
+                    assert!(d_gmkt
+                        .rejection_reasons
+                        .iter()
+                        .any(|r| r.contains("extended_hours_required")));
+                }
+
+                let mut oco_mkt = oco_exit.clone();
+                oco_mkt.order_type = OrderType::Market;
+                oco_mkt.limit_price = None;
+                let d_omkt = evaluate_pre_trade_policy(&oco_mkt, &ctx);
+                assert!(!d_omkt.allowed, "OCO Market must be rejected in {phase}");
+                if allow_ext {
+                    assert!(d_omkt
+                        .rejection_reasons
+                        .iter()
+                        .any(|r| r.contains("extended_hours_required")));
+                }
+
+                let mut oco_ioc = oco_exit.clone();
+                oco_ioc.time_in_force = TimeInForce::Ioc;
+                let d_oioc = evaluate_pre_trade_policy(&oco_ioc, &ctx);
+                assert!(!d_oioc.allowed, "OCO IOC must be rejected in {phase}");
+                if allow_ext {
+                    assert!(d_oioc
+                        .rejection_reasons
+                        .iter()
+                        .any(|r| r.contains("extended_hours_required")));
+                }
+            }
+        }
     }
 
     #[test]
