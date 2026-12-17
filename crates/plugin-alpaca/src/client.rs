@@ -14,7 +14,7 @@ use crate::wire::{
 };
 use alpaca_markets::{
     is_real_alpaca_host, AlpacaClient, AlpacaClientConfig, AlpacaError, ListFillActivitiesParams,
-    ListOrdersParams, QueryOrderStatus, Quote, ALPACA_DATA_BASE_URL,
+    ListOrdersParams, QueryOrderStatus, Quote, Snapshot, ALPACA_DATA_BASE_URL,
 };
 use async_trait::async_trait;
 use chrono::SecondsFormat;
@@ -92,24 +92,107 @@ fn map_alpaca_error(err: AlpacaError, secrets: &[&str]) -> GatewayError {
     }
 }
 
-fn map_alpaca_quote(canon: String, q: Quote) -> Option<LiveQuote> {
-    let bid_price = FixedDecimal::from_f64_checked(q.bid_price)
+/// Maximum age gap between a fresher trade and an older top-of-book quote before
+/// the quote's bid/ask is treated as stale and omitted rather than paired with the
+/// fresher trade timestamp.
+const MAX_QUOTE_LAG_BEHIND_TRADE_SECS: i64 = 6 * 3600;
+
+fn positive_fixed(v: f64) -> Option<FixedDecimal> {
+    FixedDecimal::from_f64_checked(v)
         .ok()
-        .filter(|p| p.is_positive());
-    let ask_price = FixedDecimal::from_f64_checked(q.ask_price)
-        .ok()
-        .filter(|p| p.is_positive());
-    let timestamp_utc = Some(q.timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true));
-    if bid_price.is_none() && ask_price.is_none() && timestamp_utc.is_none() {
-        return None;
-    }
+        .filter(|p| p.is_positive())
+}
+
+fn midpoint_price(
+    bid_price: Option<FixedDecimal>,
+    ask_price: Option<FixedDecimal>,
+) -> Option<FixedDecimal> {
     let two = FixedDecimal::from_i64(2).unwrap();
-    let last_price = match (bid_price, ask_price) {
+    match (bid_price, ask_price) {
         (Some(b), Some(a)) if a >= b => b.checked_add(a).and_then(|s| s.checked_div(two)).ok(),
         (Some(b), None) => Some(b),
         (None, Some(a)) => Some(a),
         _ => None,
+    }
+}
+
+fn map_alpaca_quote(canon: String, q: Quote) -> Option<LiveQuote> {
+    let bid_price = positive_fixed(q.bid_price);
+    let ask_price = positive_fixed(q.ask_price);
+    let timestamp_utc = Some(q.timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+    if bid_price.is_none() && ask_price.is_none() {
+        return None;
+    }
+    let last_price = midpoint_price(bid_price, ask_price);
+    Some(LiveQuote {
+        symbol: canon,
+        bid_price,
+        ask_price,
+        last_price,
+        timestamp_utc,
+    })
+}
+
+fn map_alpaca_snapshot(canon: String, snap: Snapshot) -> Option<LiveQuote> {
+    let quote_ts = snap.latest_quote.as_ref().map(|q| q.timestamp);
+    let trade_ts = snap.latest_trade.as_ref().map(|t| t.timestamp);
+    let bar_ts = snap
+        .minute_bar
+        .as_ref()
+        .map(|b| b.timestamp)
+        .or_else(|| snap.daily_bar.as_ref().map(|b| b.timestamp));
+
+    let quote_is_stale_vs_trade = match (quote_ts, trade_ts) {
+        (Some(qt), Some(tt)) => (tt - qt).num_seconds() > MAX_QUOTE_LAG_BEHIND_TRADE_SECS,
+        _ => false,
     };
+
+    let (bid_price, ask_price) = if quote_is_stale_vs_trade {
+        (None, None)
+    } else {
+        (
+            snap.latest_quote
+                .as_ref()
+                .and_then(|q| positive_fixed(q.bid_price)),
+            snap.latest_quote
+                .as_ref()
+                .and_then(|q| positive_fixed(q.ask_price)),
+        )
+    };
+
+    let trade_price = snap
+        .latest_trade
+        .as_ref()
+        .and_then(|t| positive_fixed(t.price));
+    let minute_close = snap
+        .minute_bar
+        .as_ref()
+        .and_then(|b| positive_fixed(b.close));
+    let daily_close = snap
+        .daily_bar
+        .as_ref()
+        .and_then(|b| positive_fixed(b.close));
+
+    let last_price = trade_price
+        .or(minute_close)
+        .or_else(|| midpoint_price(bid_price, ask_price))
+        .or(daily_close);
+
+    if bid_price.is_none() && ask_price.is_none() && last_price.is_none() {
+        return None;
+    }
+
+    let effective_quote_ts = if quote_is_stale_vs_trade {
+        None
+    } else {
+        quote_ts
+    };
+    let latest_ts = [effective_quote_ts, trade_ts, bar_ts]
+        .into_iter()
+        .flatten()
+        .max();
+    let timestamp_utc = latest_ts.map(|ts| ts.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+
     Some(LiveQuote {
         symbol: canon,
         bid_price,
@@ -173,18 +256,35 @@ impl AlpacaPlugin {
         symbols: &[String],
         feed: Option<&str>,
     ) -> BTreeMap<String, LiveQuote> {
-        let refs: Vec<&str> = symbols.iter().map(String::as_str).collect();
-        let Ok(quotes) = self.client.get_stock_latest_quotes(&refs, feed).await else {
-            return BTreeMap::new();
-        };
         let mut out = BTreeMap::new();
-        for (sym, q) in quotes {
-            let canon = canonicalize_symbol(&sym);
-            if canon.is_empty() {
-                continue;
+        let refs: Vec<&str> = symbols.iter().map(String::as_str).collect();
+        if let Ok(snapshots) = self.client.get_stock_snapshots(&refs, feed).await {
+            for (sym, snap) in snapshots {
+                let canon = canonicalize_symbol(&sym);
+                if canon.is_empty() {
+                    continue;
+                }
+                if let Some(live) = map_alpaca_snapshot(canon.clone(), snap) {
+                    out.insert(canon, live);
+                }
             }
-            if let Some(live) = map_alpaca_quote(canon.clone(), q) {
-                out.insert(canon, live);
+        }
+        let missing: Vec<&str> = symbols
+            .iter()
+            .filter(|s| !out.contains_key(s.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            if let Ok(quotes) = self.client.get_stock_latest_quotes(&missing, feed).await {
+                for (sym, q) in quotes {
+                    let canon = canonicalize_symbol(&sym);
+                    if canon.is_empty() {
+                        continue;
+                    }
+                    if let Some(live) = map_alpaca_quote(canon.clone(), q) {
+                        out.entry(canon).or_insert(live);
+                    }
+                }
             }
         }
         out

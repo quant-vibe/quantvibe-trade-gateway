@@ -1258,6 +1258,122 @@ async fn get_latest_quotes_alpaca_binary_protobuf_and_json_e2e() {
 }
 
 #[tokio::test]
+async fn get_latest_quotes_prefers_alpaca_snapshot_trade_price_and_guards_stale_book_e2e() {
+    let alpaca_upstream = Router::new()
+        .route(
+            "/v2/stocks/snapshots",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                let syms = params.get("symbols").cloned().unwrap_or_default();
+                assert!(syms.contains("JBL"), "expected JBL in snapshots query, got {syms}");
+                assert!(syms.contains("BIPC"), "expected BIPC in snapshots query, got {syms}");
+                Json(json!({
+                    "JBL": {
+                        "latestTrade": {
+                            "t": "2026-12-17T16:45:05Z",
+                            "p": 305.28,
+                            "s": 100
+                        },
+                        "latestQuote": {
+                            "t": "2026-12-17T16:45:00Z",
+                            "bp": 288.01,
+                            "ap": 308.95
+                        }
+                    },
+                    "BIPC": {
+                        "latestTrade": {
+                            "t": "2026-12-17T16:40:00Z",
+                            "p": 49.10,
+                            "s": 50
+                        },
+                        "latestQuote": {
+                            "t": "2026-11-20T20:55:00Z",
+                            "bp": 41.00,
+                            "ap": 55.00
+                        }
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/v2/stocks/quotes/latest",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                let syms = params.get("symbols").cloned().unwrap_or_default();
+                assert_eq!(syms, "BRK.B", "only snapshot-missing symbol should fall back");
+                Json(json!({
+                    "quotes": {
+                        "BRK.B": {
+                            "bp": 510.20,
+                            "ap": 510.40,
+                            "t": "2026-12-17T16:45:02Z"
+                        }
+                    }
+                }))
+            }),
+        );
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(upstream_listener, alpaca_upstream).await.unwrap();
+    });
+
+    let dir = tempdir().unwrap();
+    let creds = AlpacaCredentials::new(
+        ExecutionEnvironment::Paper,
+        "PK1234567890ABCDEFGH",
+        "paper-alpaca-secret-0123456789",
+    )
+    .unwrap();
+    let alpaca_cfg = AlpacaPluginConfig::new(
+        ExecutionEnvironment::Paper,
+        creds,
+        LiveSafetyLocks::default(),
+    )
+    .with_loopback_url(&upstream_base);
+    let alpaca = Arc::new(AlpacaPlugin::new(alpaca_cfg).unwrap());
+
+    let registry = PluginRegistry::new("alpaca");
+    registry.register(alpaca).unwrap();
+
+    let mut cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
+    cfg.auth_token = Some(SecretString::new("snapshot-quotes-token-987654321"));
+    let state = GatewayState::new(cfg, registry).unwrap();
+
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let resp = http
+        .get(format!("{base}/v1/quotes/latest?symbols=JBL,BIPC,BRK-B"))
+        .header("Authorization", "Bearer snapshot-quotes-token-987654321")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let payload: Value = resp.json().await.unwrap();
+
+    // JBL: real latestTrade (305.28) wins over thin-IEX midpoint (298.48), keeping live bid/ask.
+    assert_eq!(payload["quotes"]["JBL"]["last_price"], "305.28");
+    assert_eq!(payload["quotes"]["JBL"]["bid_price"], "288.01");
+    assert_eq!(payload["quotes"]["JBL"]["ask_price"], "308.95");
+    assert_eq!(payload["quotes"]["JBL"]["timestamp_utc"], "2026-12-17T16:45:05Z");
+
+    // BIPC: 27-day-old bid/ask is omitted instead of being stamped with today's trade timestamp.
+    assert_eq!(payload["quotes"]["BIPC"]["last_price"], "49.1");
+    assert!(payload["quotes"]["BIPC"]["bid_price"].is_null());
+    assert!(payload["quotes"]["BIPC"]["ask_price"].is_null());
+    assert_eq!(payload["quotes"]["BIPC"]["timestamp_utc"], "2026-12-17T16:40:00Z");
+
+    // BRK-B: absent from snapshots response, cleanly falls back to /v2/stocks/quotes/latest.
+    assert_eq!(payload["quotes"]["BRK-B"]["last_price"], "510.3");
+    assert_eq!(payload["quotes"]["BRK-B"]["bid_price"], "510.2");
+    assert_eq!(payload["quotes"]["BRK-B"]["ask_price"], "510.4");
+}
+
+#[tokio::test]
 async fn after_hours_allows_rth_queued_oco_protective_exit_e2e() {
     let dir = tempdir().unwrap();
     let papersim = Arc::new(PaperSimPlugin::new(FixedDecimal::from_i64(100_000).unwrap()));
