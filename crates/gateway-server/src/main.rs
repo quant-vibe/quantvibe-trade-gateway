@@ -76,6 +76,61 @@ enum Commands {
         #[arg(long, default_value = "100000")]
         initial_cash: String,
     },
+
+    /// Probe a running local gateway HTTP health endpoint (exits 0 on HTTP 2xx, 1 otherwise).
+    Healthcheck {
+        /// Loopback health endpoint URL (e.g., `http://127.0.0.1:8788/healthz` or `/readyz`).
+        #[arg(long, default_value = "http://127.0.0.1:8788/healthz")]
+        url: String,
+
+        /// Request timeout in seconds (1..=30).
+        #[arg(long, default_value_t = 3)]
+        timeout_secs: u64,
+    },
+}
+
+fn validate_healthcheck_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("invalid healthcheck URL: {e}"))?;
+    if parsed.scheme() != "http" {
+        return Err(format!(
+            "healthcheck URL must use http:// scheme (got {:?})",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("healthcheck URL must not contain userinfo".to_string());
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost") => {}
+        Some(url::Host::Ipv4(ip)) if ip.is_loopback() => {}
+        Some(url::Host::Ipv6(ip)) if ip.is_loopback() => {}
+        other => {
+            return Err(format!(
+                "healthcheck URL must target loopback (127.0.0.1, ::1, or localhost), got {other:?}"
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
+async fn run_healthcheck(raw_url: &str, timeout_secs: u64) -> Result<(), String> {
+    let parsed = validate_healthcheck_url(raw_url)?;
+    let timeout = std::time::Duration::from_secs(timeout_secs.clamp(1, 30));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+    let resp = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|e| format!("healthcheck request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("healthcheck returned HTTP {}", resp.status()));
+    }
+    Ok(())
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -185,6 +240,12 @@ async fn main() {
             let plugin = PaperSimPlugin::new(cash);
             if let Err(e) = serve_stdio_protobuf_plugin(&plugin).await {
                 eprintln!("stdio protobuf plugin I/O error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Commands::Healthcheck { url, timeout_secs } => {
+            if let Err(e) = run_healthcheck(&url, timeout_secs).await {
+                eprintln!("{e}");
                 std::process::exit(1);
             }
         }
@@ -595,5 +656,51 @@ mod tests {
             Commands::Serve { bind, .. } => assert_eq!(bind, "127.0.0.1:8788"),
             other => panic!("expected Serve subcommand, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_healthcheck_defaults_and_loopback_validation() {
+        let parsed = Cli::try_parse_from(["quantvibe-trade-gateway", "healthcheck"]).unwrap();
+        match parsed.command {
+            Commands::Healthcheck { url, timeout_secs } => {
+                assert_eq!(url, "http://127.0.0.1:8788/healthz");
+                assert_eq!(timeout_secs, 3);
+            }
+            other => panic!("expected Healthcheck subcommand, got {other:?}"),
+        }
+        assert!(validate_healthcheck_url("http://127.0.0.1:8788/healthz").is_ok());
+        assert!(validate_healthcheck_url("http://localhost:8788/readyz").is_ok());
+        assert!(validate_healthcheck_url("http://[::1]:8788/healthz").is_ok());
+        assert!(validate_healthcheck_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_healthcheck_url("https://example.com/healthz").is_err());
+        assert!(validate_healthcheck_url("http://user:pass@127.0.0.1:8788/healthz").is_err());
+    }
+
+    #[tokio::test]
+    async fn run_healthcheck_probes_live_http_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route("/healthz", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/failz",
+                axum::routing::get(|| async {
+                    (axum::http::StatusCode::SERVICE_UNAVAILABLE, "down")
+                }),
+            );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        run_healthcheck(&format!("http://{addr}/healthz"), 2)
+            .await
+            .expect("200 OK must pass healthcheck");
+        assert!(
+            run_healthcheck(&format!("http://{addr}/failz"), 2)
+                .await
+                .is_err(),
+            "503 must fail healthcheck"
+        );
+        handle.abort();
     }
 }
